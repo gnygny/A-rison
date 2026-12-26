@@ -1,4 +1,5 @@
-import type { EqBand, EqPreset, Playlist, RadioStation, Track, VirtualFolderNode } from '../types/audio';
+import type { DriveInfo, EqBand, EqPreset, Playlist, RadioStation, Track, VirtualFolderNode } from '../types/audio';
+import { BUNDLED_LIVE_RADIO_STATIONS } from './bundledRadioStations';
 
 export const COVER_IMAGES = {
   analogHorizon: '/src/assets/images/cover_analog_horizon_1798282745325.jpg',
@@ -7,6 +8,21 @@ export const COVER_IMAGES = {
   tokyoNocturne: '/src/assets/images/cover_tokyo_nocturne_1798282746554.jpg',
   modularPulse: '/src/assets/images/cover_modular_pulse_1798282746262.jpg',
 } as const;
+
+export const INITIAL_DRIVES: DriveInfo[] = [
+  {
+    id: 'drive-c',
+    label: 'C:\\ Local Audio',
+    path: 'C:/Music',
+    kind: 'virtual',
+  },
+  {
+    id: 'drive-d',
+    label: 'D:\\ Vinyl & Archives',
+    path: 'D:/Audio_Archive',
+    kind: 'virtual',
+  },
+];
 
 export const INITIAL_TRACKS: Track[] = [
   {
@@ -24,7 +40,8 @@ export const INITIAL_TRACKS: Track[] = [
     bitDepth: 24,
     loudnessLufs: -10.8,
     coverUrl: COVER_IMAGES.analogHorizon,
-    filePath: '/Music/Lossless_FLAC/01_Brutalist_Sunbeam.flac',
+    filePath: 'C:/Music/Lossless_FLAC/01_Brutalist_Sunbeam.flac',
+    driveId: 'drive-c',
     synthSeed: 1,
   },
   {
@@ -42,7 +59,8 @@ export const INITIAL_TRACKS: Track[] = [
     bitDepth: 16,
     loudnessLufs: -9.4,
     coverUrl: COVER_IMAGES.midnightDub,
-    filePath: '/Music/Lossless_FLAC/02_Copper_Refraction.flac',
+    filePath: 'C:/Music/Lossless_FLAC/02_Copper_Refraction.flac',
+    driveId: 'drive-c',
     synthSeed: 2,
   },
   {
@@ -60,7 +78,8 @@ export const INITIAL_TRACKS: Track[] = [
     bitDepth: 24,
     loudnessLufs: -18.4,
     coverUrl: COVER_IMAGES.nordicEchoes,
-    filePath: '/Music/Vinyl_WAV_Rips/01_Basalt_Tide.wav',
+    filePath: 'D:/Audio_Archive/Vinyl_WAV_Rips/01_Basalt_Tide.wav',
+    driveId: 'drive-d',
     synthSeed: 3,
   },
   {
@@ -78,7 +97,8 @@ export const INITIAL_TRACKS: Track[] = [
     bitDepth: 24,
     loudnessLufs: -16.2,
     coverUrl: COVER_IMAGES.tokyoNocturne,
-    filePath: '/Music/Lossless_FLAC/03_Shinjuku_Rain_Study.flac',
+    filePath: 'C:/Music/Lossless_FLAC/03_Shinjuku_Rain_Study.flac',
+    driveId: 'drive-c',
     synthSeed: 4,
   },
   {
@@ -95,7 +115,8 @@ export const INITIAL_TRACKS: Track[] = [
     sampleRateHz: 48000,
     loudnessLufs: -8.6,
     coverUrl: COVER_IMAGES.modularPulse,
-    filePath: '/Music/Ogg_Archives/01_Kinetic_Brass_Loop.ogg',
+    filePath: 'D:/Audio_Archive/Ogg_Archives/01_Kinetic_Brass_Loop.ogg',
+    driveId: 'drive-d',
     synthSeed: 5,
   },
   {
@@ -112,7 +133,8 @@ export const INITIAL_TRACKS: Track[] = [
     sampleRateHz: 44100,
     loudnessLufs: -14.8,
     coverUrl: COVER_IMAGES.analogHorizon,
-    filePath: '/Music/Electronic_Sets/02_Warm_Tape_Cadence.mp3',
+    filePath: 'C:/Music/Electronic_Sets/02_Warm_Tape_Cadence.mp3',
+    driveId: 'drive-c',
     synthSeed: 6,
   },
   {
@@ -129,7 +151,8 @@ export const INITIAL_TRACKS: Track[] = [
     sampleRateHz: 48000,
     loudnessLufs: -11.5,
     coverUrl: COVER_IMAGES.midnightDub,
-    filePath: '/Music/Ogg_Archives/02_Submerged_Resonance.ogg',
+    filePath: 'D:/Audio_Archive/Ogg_Archives/02_Submerged_Resonance.ogg',
+    driveId: 'drive-d',
     synthSeed: 7,
   },
   {
@@ -147,7 +170,8 @@ export const INITIAL_TRACKS: Track[] = [
     bitDepth: 24,
     loudnessLufs: -15.6,
     coverUrl: COVER_IMAGES.tokyoNocturne,
-    filePath: '/Music/Vinyl_WAV_Rips/02_Glass_Corridor_4AM.wav',
+    filePath: 'D:/Audio_Archive/Vinyl_WAV_Rips/02_Glass_Corridor_4AM.wav',
+    driveId: 'drive-d',
     synthSeed: 8,
   },
 ];
@@ -180,32 +204,46 @@ export const INITIAL_FOLDERS: VirtualFolderNode[] = [
   {
     id: 'dir-root',
     name: 'Music',
-    path: '/Music',
-    trackIds: [],
+    path: 'C:/Music',
+    driveId: 'drive-c',
+    trackIds: ['trk-06'],
     children: [
       {
         id: 'dir-flac',
         name: 'Lossless_FLAC',
-        path: '/Music/Lossless_FLAC',
+        path: 'C:/Music/Lossless_FLAC',
+        driveId: 'drive-c',
         trackIds: ['trk-01', 'trk-02', 'trk-04'],
       },
       {
+        id: 'dir-mp3',
+        name: 'Electronic_Sets',
+        path: 'C:/Music/Electronic_Sets',
+        driveId: 'drive-c',
+        trackIds: ['trk-06'],
+      },
+    ],
+  },
+  {
+    id: 'dir-archive-root',
+    name: 'Audio_Archive',
+    path: 'D:/Audio_Archive',
+    driveId: 'drive-d',
+    trackIds: [],
+    children: [
+      {
         id: 'dir-wav',
         name: 'Vinyl_WAV_Rips',
-        path: '/Music/Vinyl_WAV_Rips',
+        path: 'D:/Audio_Archive/Vinyl_WAV_Rips',
+        driveId: 'drive-d',
         trackIds: ['trk-03', 'trk-08'],
       },
       {
         id: 'dir-ogg',
         name: 'Ogg_Archives',
-        path: '/Music/Ogg_Archives',
+        path: 'D:/Audio_Archive/Ogg_Archives',
+        driveId: 'drive-d',
         trackIds: ['trk-05', 'trk-07'],
-      },
-      {
-        id: 'dir-mp3',
-        name: 'Electronic_Sets',
-        path: '/Music/Electronic_Sets',
-        trackIds: ['trk-06'],
       },
     ],
   },
@@ -1014,10 +1052,23 @@ export const INITIAL_HAM_STATIONS: RadioStation[] = [
   },
 ];
 
-export const ALL_INITIAL_STATIONS: RadioStation[] = [
-  ...INITIAL_RADIO_STATIONS.map((s) => ({ ...s, category: 'broadcast' as const })),
-  ...INITIAL_HAM_STATIONS,
-];
+export const ALL_INITIAL_STATIONS: RadioStation[] = (() => {
+  const base: RadioStation[] = [
+    ...INITIAL_RADIO_STATIONS.map((s) => ({ ...s, category: 'broadcast' as const })),
+    ...INITIAL_HAM_STATIONS,
+  ];
+  const seenIds = new Set(base.map((s) => s.id.toLowerCase()));
+  const seenUrls = new Set(base.map((s) => s.streamURL.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '')));
+  for (const st of BUNDLED_LIVE_RADIO_STATIONS) {
+    const idKey = st.id.toLowerCase();
+    const urlKey = st.streamURL.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    if (seenIds.has(idKey) || seenUrls.has(urlKey)) continue;
+    seenIds.add(idKey);
+    seenUrls.add(urlKey);
+    base.push(st);
+  }
+  return base;
+})();
 
 export const COUNTRY_COORDS: Record<string, { name: string; lat: number; lng: number }> = {
   US: { name: 'United States', lat: 39.8, lng: -98.5 },

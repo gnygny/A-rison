@@ -14,6 +14,7 @@ import {
   COUNTRY_COORDS,
   DEFAULT_EQ_BANDS,
   EQ_PRESETS,
+  INITIAL_DRIVES,
   INITIAL_FOLDERS,
   INITIAL_HAM_STATIONS,
   INITIAL_PLAYLISTS,
@@ -24,6 +25,7 @@ import type {
   AppearanceSettings,
   AutoDjConfig,
   DeckTelemetry,
+  DriveInfo,
   DspEffectsConfig,
   EqBand,
   EqPreset,
@@ -38,13 +40,24 @@ import {
   buildSmartBpmPlaylist,
   computeAutoGainDb,
   deduplicateStations,
-  detectAudioFormat,
+  filterImportableAudioFiles,
   formatDuration,
   isDuplicateStation,
+  removeTracksFromPlayerState,
   reorderList,
   sanitizeUniqueStations,
 } from './utils/audioLogic';
 import { fetchCoverArtOnline, resolveTrackCover } from './utils/coverArt';
+import {
+  buildLightweightTrackRef,
+  deleteFileHandleRef,
+  fetchNativeDrives,
+  loadImportedTrackRefs,
+  resolveTrackSourceForPlayback,
+  saveImportedTrackRefs,
+  verifyTrackAccessibility,
+  type PickedDirectoryFile,
+} from './utils/localFsBridge';
 import {
   decryptLovedTracksVault,
   encryptLovedTracksVault,
@@ -143,10 +156,16 @@ function blendHairlineStrong(hex: string, isLight?: boolean): string {
 }
 
 export default function App() {
-  // Core library & persistence
-  const [tracksById, setTracksById] = useState<Record<string, Track>>(() =>
-    Object.fromEntries(INITIAL_TRACKS.map((t) => [t.id, t]))
-  );
+  // Core library & lightweight reference-only persistence for imported local tracks
+  const [tracksById, setTracksById] = useState<Record<string, Track>>(() => {
+    const base = Object.fromEntries(INITIAL_TRACKS.map((t) => [t.id, t]));
+    const savedRefs = loadImportedTrackRefs();
+    for (const ref of savedRefs) {
+      base[ref.id] = ref;
+    }
+    return base;
+  });
+  const [drives, setDrives] = useState<DriveInfo[]>(INITIAL_DRIVES);
   const [playlists, setPlaylists] = useState<Playlist[]>(() =>
     loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS)
   );
@@ -154,15 +173,37 @@ export default function App() {
     () =>
       loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS)[0]?.id ?? INITIAL_PLAYLISTS[0].id
   );
-  const [folders, setFolders] = useState<VirtualFolderNode[]>(INITIAL_FOLDERS);
+  const [folders, setFolders] = useState<VirtualFolderNode[]>(() => {
+    const savedRefs = loadImportedTrackRefs();
+    if (savedRefs.length === 0) return INITIAL_FOLDERS;
+    const grouped = new Map<string, { label: string; path: string; driveId: string; ids: string[] }>();
+    for (const ref of savedRefs) {
+      const key = ref.album || 'Imported Music';
+      const entry = grouped.get(key) ?? {
+        label: key,
+        path: ref.filePath.replace(/[^/\\]+$/, '').replace(/[\\/]+$/, '') || `/${key}`,
+        driveId: ref.driveId || 'drive-c',
+        ids: [],
+      };
+      entry.ids.push(ref.id);
+      grouped.set(key, entry);
+    }
+    const restoredNodes: VirtualFolderNode[] = Array.from(grouped.values()).map((g, idx) => ({
+      id: `dir-restored-${idx}-${g.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      name: g.label,
+      path: g.path,
+      driveId: g.driveId,
+      trackIds: g.ids,
+      isRealImport: true,
+    }));
+    return [...INITIAL_FOLDERS, ...restoredNodes];
+  });
   const [stations, setStations] = useState<RadioStation[]>(() => {
     const stored = sanitizeUniqueStations(
       loadStoredArray(STORAGE_KEYS.stations, ALL_INITIAL_STATIONS)
     );
-    // Ensure seeded HAM radio stations are merged cleanly for returning users without duplicates
-    const hasHam = stored.some((s) => s.category === 'ham');
-    if (hasHam) return stored;
-    const merged = deduplicateStations(INITIAL_HAM_STATIONS, stored);
+    // Merge all pre-loaded Broadcast + HAM stations cleanly without duplicates
+    const merged = deduplicateStations(ALL_INITIAL_STATIONS, stored);
     return sanitizeUniqueStations([...stored, ...merged.added]);
   });
 
@@ -173,6 +214,8 @@ export default function App() {
   const radioBrowserBootedRef = useRef(false);
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
+  const tracksByIdRef = useRef(tracksById);
+  tracksByIdRef.current = tracksById;
 
   // Appearance, 40 Color Themes, Transparent Player, Floating Window & Background Media
   const [appearance, setAppearance] = useState<AppearanceSettings>(() =>
@@ -185,6 +228,7 @@ export default function App() {
   const [rustModalOpen, setRustModalOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [isFetchingCover, setIsFetchingCover] = useState(false);
+  const [isImportingFiles, setIsImportingFiles] = useState(false);
 
   // Playback state
   const [currentTrackId, setCurrentTrackId] = useState<string | null>(INITIAL_TRACKS[0].id);
@@ -337,13 +381,9 @@ export default function App() {
         }
         if (Array.isArray(payload.radioStations) && payload.radioStations.length > 0) {
           const restored = sanitizeUniqueStations(payload.radioStations);
-          const hasHam = restored.some((s) => s.category === 'ham');
-          if (hasHam) {
-            setStations(restored);
-          } else {
-            const merged = deduplicateStations(INITIAL_HAM_STATIONS, restored);
-            setStations(sanitizeUniqueStations([...restored, ...merged.added]));
-          }
+          const mergedAll = deduplicateStations(ALL_INITIAL_STATIONS, restored);
+          const mergedHam = deduplicateStations(INITIAL_HAM_STATIONS, [...restored, ...mergedAll.added]);
+          setStations(sanitizeUniqueStations([...restored, ...mergedAll.added, ...mergedHam.added]));
         }
       } catch {
         // Ignore if device key rotated or vault corrupted
@@ -461,16 +501,139 @@ export default function App() {
   const currentTrackRef = useRef(currentTrack);
   currentTrackRef.current = currentTrack;
 
-  const playTrackNow = useCallback(async (track: Track) => {
-    setActiveRadioId(null);
-    setCurrentTrackId(track.id);
-    setDuration(track.duration);
-    setCurrentTime(0);
-    setIsPlaying(true);
-    setStatusNote('');
-    autoTriggeredForRef.current = null;
-    await engineRef.current?.playTrack(track, 0);
+  // Persist lightweight imported local track references (never copies full audio file bytes)
+  useEffect(() => {
+    saveImportedTrackRefs(Object.values(tracksById));
+  }, [tracksById]);
+
+  // Probe real OS drives when running inside the native Rust desktop shell
+  useEffect(() => {
+    let active = true;
+    const loadDrives = async () => {
+      const native = await fetchNativeDrives();
+      if (!active || !native || native.length === 0) return;
+      setDrives([...native, ...INITIAL_DRIVES]);
+    };
+    void loadDrives();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  // Remove tracks strictly from the player & playlists (NEVER deletes any audio files on any drive)
+  const handleRemoveTracksFromPlayer = useCallback(
+    (trackIds: string[], customNote?: string) => {
+      if (trackIds.length === 0) return;
+      const removeSet = new Set(trackIds);
+
+      // Release stored browser handle references cleanly (never touches the underlying disk file)
+      for (const id of trackIds) {
+        const trk = tracksByIdRef.current[id];
+        if (trk?.fileHandleKey) {
+          void deleteFileHandleRef(trk.fileHandleKey);
+        }
+        if (trk?.sourceUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(trk.sourceUrl);
+        }
+      }
+
+      const result = removeTracksFromPlayerState(
+        tracksByIdRef.current,
+        playlists,
+        lovedTrackIds,
+        trackIds
+      );
+      setTracksById(result.tracksById);
+      setPlaylists(result.playlists);
+      setLovedTrackIds(result.lovedTrackIds);
+
+      // Remove references from imported folder nodes too (never touches disk)
+      setFolders((prev) => {
+        const cleanTree = (nodes: VirtualFolderNode[]): VirtualFolderNode[] =>
+          nodes
+            .map((node) => ({
+              ...node,
+              trackIds: node.trackIds.filter((id) => !removeSet.has(id)),
+              children: node.children ? cleanTree(node.children) : undefined,
+            }))
+            .filter(
+              (node) => !node.isRealImport || node.trackIds.length > 0 || (node.children?.length ?? 0) > 0
+            );
+        return cleanTree(prev);
+      });
+
+      if (currentTrackId && removeSet.has(currentTrackId)) {
+        engineRef.current?.stop();
+        setIsPlaying(false);
+        setCurrentTime(0);
+        const remainingIds = (activePlaylist?.trackIds ?? []).filter((id) => !removeSet.has(id));
+        setCurrentTrackId(remainingIds[0] ?? Object.keys(result.tracksById)[0] ?? null);
+      }
+
+      setStatusNote(
+        customNote ?? `Removed ${trackIds.length} track(s) from player (drive files untouched)`
+      );
+    },
+    [activePlaylist?.trackIds, currentTrackId, lovedTrackIds, playlists]
+  );
+
+  // Check accessibility of all imported local tracks and automatically remove any that are no longer accessible
+  const verifyAndPruneInaccessibleTracks = useCallback(async (): Promise<{ removedCount: number }> => {
+    const locals = Object.values(tracksByIdRef.current).filter((t) => t.isLocalImport);
+    if (locals.length === 0) return { removedCount: 0 };
+
+    const missingIds: string[] = [];
+    for (const trk of locals) {
+      const ok = await verifyTrackAccessibility(trk);
+      if (!ok) missingIds.push(trk.id);
+    }
+
+    if (missingIds.length > 0) {
+      handleRemoveTracksFromPlayer(
+        missingIds,
+        `Removed ${missingIds.length} inaccessible local file(s) from player`
+      );
+    }
+    return { removedCount: missingIds.length };
+  }, [handleRemoveTracksFromPlayer]);
+
+  // Verify imported track references on startup (auto-remove files no longer accessible on disk)
+  const initialAccessibilityCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!pqHydrated || initialAccessibilityCheckedRef.current) return;
+    initialAccessibilityCheckedRef.current = true;
+    void verifyAndPruneInaccessibleTracks();
+  }, [pqHydrated, verifyAndPruneInaccessibleTracks]);
+
+  const playTrackNow = useCallback(
+    async (track: Track) => {
+      let playableTrack = track;
+      if (track.isLocalImport) {
+        const resolvedUrl = await resolveTrackSourceForPlayback(track);
+        if (!resolvedUrl) {
+          handleRemoveTracksFromPlayer(
+            [track.id],
+            `Removed "${track.title}" — file is no longer accessible on drive`
+          );
+          return;
+        }
+        if (resolvedUrl !== track.sourceUrl) {
+          playableTrack = { ...track, sourceUrl: resolvedUrl };
+          setTracksById((prev) => ({ ...prev, [track.id]: playableTrack }));
+        }
+      }
+
+      setActiveRadioId(null);
+      setCurrentTrackId(playableTrack.id);
+      setDuration(playableTrack.duration);
+      setCurrentTime(0);
+      setIsPlaying(true);
+      setStatusNote('');
+      autoTriggeredForRef.current = null;
+      await engineRef.current?.playTrack(playableTrack, 0);
+    },
+    [handleRemoveTracksFromPlayer]
+  );
 
   const triggerAutoDjBlend = useCallback(async (target: Track) => {
     if (!engineRef.current) return;
@@ -639,104 +802,173 @@ export default function App() {
     }
   }, []);
 
-  // Drag-and-drop & File System Folder Import (grabs embedded cover art first, then internet fallback!)
-  const handleImportRealFiles = useCallback(
-    async (fileList: FileList | File[], folderLabel = 'Dropped Music') => {
-      const files = Array.from(fileList);
-      const valid = files.filter((f) => detectAudioFormat(f.name) !== null);
-      if (valid.length === 0) {
-        setStatusNote('Supported formats: FLAC, OGG Vorbis, MP3, WAV');
-        return;
-      }
-
-      const newTracks: Track[] = [];
-      for (const file of valid) {
-        const format = detectAudioFormat(file.name) ?? 'MP3';
-        const objectUrl = URL.createObjectURL(file);
-        const analysis = await analyzeDroppedAudioFile(file);
-        const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ');
-        const relPath =
-          (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
-          `/${folderLabel}/${file.name}`;
-
-        // Estimate accurate KBPS from file byte size & decoded duration
-        const computedKbps =
-          analysis.duration > 1
-            ? Math.max(64, Math.round((file.size * 8) / (analysis.duration * 1000)))
-            : format === 'FLAC' || format === 'WAV'
-              ? 1411
-              : 320;
-
-        // Grab embedded cover from the music file first, search online if unavailable
-        const cover = await resolveTrackCover(file, cleanTitle, folderLabel);
-
-        newTracks.push({
-          id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          title: cleanTitle,
-          artist: folderLabel,
-          album: 'Local Import',
-          duration: analysis.duration,
-          style: 'Local Audio',
-          bpm: analysis.bpm,
-          musicalKey: '8A',
-          format,
-          bitrateKbps: computedKbps,
-          sampleRateHz: 48000,
-          bitDepth: format === 'FLAC' || format === 'WAV' ? 24 : undefined,
-          loudnessLufs: analysis.loudnessLufs,
-          coverUrl: cover.url,
-          coverSource: cover.source,
-          sourceUrl: objectUrl,
-          filePath: relPath.startsWith('/') ? relPath : `/${relPath}`,
-        });
-      }
-
+  // Lightweight reference-only track import (used by native Rust drive scanning)
+  const handleImportTrackReferences = useCallback(
+    (refs: Track[], folderLabel: string, folderPath: string, driveId?: string) => {
+      if (refs.length === 0) return;
       setTracksById((prev) => {
         const next = { ...prev };
-        newTracks.forEach((t) => {
-          next[t.id] = t;
-        });
+        for (const t of refs) {
+          next[t.id] = { ...prev[t.id], ...t };
+        }
         return next;
       });
 
-      const newIds = newTracks.map((t) => t.id);
+      const newIds = refs.map((t) => t.id);
       setPlaylists((prev) =>
         prev.map((pl) =>
-          pl.id === activePlaylistId ? { ...pl, trackIds: [...pl.trackIds, ...newIds] } : pl
+          pl.id === activePlaylistId
+            ? { ...pl, trackIds: Array.from(new Set([...pl.trackIds, ...newIds])) }
+            : pl
         )
       );
 
-      // Mount into File System Explorer tree
       setFolders((prev) => {
+        const existingIdx = prev.findIndex((f) => f.path === folderPath && f.isRealImport);
+        if (existingIdx >= 0) {
+          return prev.map((f, idx) =>
+            idx === existingIdx
+              ? { ...f, trackIds: Array.from(new Set([...f.trackIds, ...newIds])) }
+              : f
+          );
+        }
         const mountNode: VirtualFolderNode = {
           id: `dir-imp-${Date.now()}`,
           name: folderLabel,
-          path: `/Imported/${folderLabel}`,
+          path: folderPath,
+          driveId: driveId ?? 'drive-c',
           trackIds: newIds,
           isRealImport: true,
         };
         return [...prev, mountNode];
       });
 
-      const coverHint =
-        newTracks[0].coverSource === 'embedded'
-          ? ' · embedded cover extracted'
-          : newTracks[0].coverSource === 'internet'
-            ? ' · cover fetched online'
-            : '';
       setStatusNote(
-        `Loaded ${newTracks.length} audio file(s) (${newTracks[0].format} · ${newTracks[0].bitrateKbps} kbps${coverHint})`
+        `Indexed ${refs.length} audio ref(s) from "${folderLabel}" (lightweight reference · drive files untouched)`
       );
-      await playTrackNow(newTracks[0]);
     },
-    [activePlaylistId, playTrackNow]
+    [activePlaylistId]
+  );
+
+  // Drag-and-drop & File System Folder Import:
+  // - Strictly imports ONLY FLAC, OGG, MP3, WAV
+  // - Respects includeSubfolders option
+  // - Uses lightweight references (never copies full audio file bytes into storage)
+  // - Keeps existing analyzeDroppedAudioFile & embedded cover extraction capabilities intact
+  const handleImportRealFiles = useCallback(
+    async (
+      fileList: FileList | File[],
+      folderLabel = 'Dropped Music',
+      options?: { includeSubfolders?: boolean; driveId?: string; pickedHandles?: PickedDirectoryFile[] }
+    ): Promise<{ addedCount: number; skippedNonAudio: number }> => {
+      setIsImportingFiles(true);
+      try {
+        const includeSubfolders = options?.includeSubfolders ?? true;
+        const handleByRelPath = new Map<string, string>();
+        if (options?.pickedHandles) {
+          for (const item of options.pickedHandles) {
+            if (item.handleKey) handleByRelPath.set(item.relativePath, item.handleKey);
+          }
+        }
+
+        const rawFiles = Array.from(fileList);
+        const candidates = rawFiles.map((file, i) => {
+          const pickedRel = options?.pickedHandles?.[i]?.relativePath;
+          const relPath =
+            pickedRel ||
+            (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+            `${folderLabel}/${file.name}`;
+          return { file, name: file.name, relativePath: relPath };
+        });
+
+        const valid = filterImportableAudioFiles(candidates, includeSubfolders);
+        const skippedNonAudio = rawFiles.length - valid.length;
+
+        if (valid.length === 0) {
+          setStatusNote('Supported formats: FLAC, OGG, MP3, WAV (check Include sub-folders option)');
+          return { addedCount: 0, skippedNonAudio };
+        }
+
+        const newTracks: Track[] = [];
+        for (const item of valid) {
+          const { file, relativePath } = item;
+          const objectUrl = URL.createObjectURL(file);
+          const handleKey = handleByRelPath.get(relativePath);
+          const normalizedPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
+
+          // Keep lightweight metadata reference (only run deep waveform analysis on small single-file drops <= 12MB)
+          const quickAnalysis =
+            valid.length <= 3 && file.size <= 12 * 1024 * 1024
+              ? await analyzeDroppedAudioFile(file)
+              : null;
+
+          const baseRef = buildLightweightTrackRef({
+            fileName: file.name,
+            filePath: normalizedPath,
+            fileSizeBytes: file.size,
+            folderLabel,
+            driveId: options?.driveId ?? 'drive-c',
+            fileHandleKey: handleKey,
+            sourceUrl: objectUrl,
+          });
+          if (!baseRef) continue;
+
+          // Grab embedded header cover for first few files without buffering full music libraries
+          const cover =
+            valid.length <= 6
+              ? await resolveTrackCover(file, baseRef.title, folderLabel)
+              : { url: undefined, source: undefined };
+
+          const duration = quickAnalysis?.duration ?? baseRef.duration;
+          const computedKbps =
+            duration > 1 && file.size > 0
+              ? Math.max(64, Math.round((file.size * 8) / (duration * 1000)))
+              : baseRef.bitrateKbps;
+
+          newTracks.push({
+            ...baseRef,
+            duration,
+            bpm: quickAnalysis?.bpm ?? baseRef.bpm,
+            bitrateKbps: computedKbps,
+            loudnessLufs: quickAnalysis?.loudnessLufs ?? baseRef.loudnessLufs,
+            coverUrl: cover.url,
+            coverSource: cover.source,
+          });
+        }
+
+        if (newTracks.length === 0) {
+          return { addedCount: 0, skippedNonAudio };
+        }
+
+        handleImportTrackReferences(
+          newTracks,
+          folderLabel,
+          `/${folderLabel}`,
+          options?.driveId ?? 'drive-c'
+        );
+
+        const coverHint =
+          newTracks[0].coverSource === 'embedded'
+            ? ' · embedded cover extracted'
+            : newTracks[0].coverSource === 'internet'
+              ? ' · cover fetched online'
+              : '';
+        setStatusNote(
+          `Indexed ${newTracks.length} audio file(s) (${newTracks[0].format} · ${newTracks[0].bitrateKbps} kbps${coverHint})`
+        );
+        return { addedCount: newTracks.length, skippedNonAudio };
+      } finally {
+        setIsImportingFiles(false);
+      }
+    },
+    [handleImportTrackReferences]
   );
 
   const handleGlobalDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDraggingFiles(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      await handleImportRealFiles(e.dataTransfer.files, 'Dropped Files');
+      await handleImportRealFiles(e.dataTransfer.files, 'Dropped Files', { includeSubfolders: true });
     }
   };
 
@@ -1087,10 +1319,10 @@ export default function App() {
         ref={quickFileInputRef}
         type="file"
         multiple
-        accept=".flac,.ogg,.oga,.mp3,.wav,audio/*"
+        accept=".flac,.ogg,.oga,.mp3,.wav"
         onChange={async (e) => {
           if (e.target.files && e.target.files.length > 0) {
-            await handleImportRealFiles(e.target.files, 'Imported Audio');
+            await handleImportRealFiles(e.target.files, 'Imported Audio', { includeSubfolders: true });
             e.target.value = '';
           }
         }}
@@ -1452,6 +1684,7 @@ export default function App() {
                         .map((id) => tracksById[id])
                         .filter(Boolean)}
                       onPlayTrack={(trk) => void playTrackNow(trk)}
+                      onRemoveTracksFromPlayer={(ids) => handleRemoveTracksFromPlayer(ids)}
                     />
                   </div>
 
@@ -1464,11 +1697,15 @@ export default function App() {
                     inert={activeScreen !== 'explorer'}
                   >
                     <FileExplorerView
+                      drives={drives}
                       folders={folders}
                       tracksById={tracksById}
                       activePlaylistName={activePlaylist?.name ?? 'Active Playlist'}
+                      isImporting={isImportingFiles}
                       onImportRealFiles={handleImportRealFiles}
+                      onImportTrackReferences={handleImportTrackReferences}
                       onImportTrackIdsToPlaylist={handleImportTrackIdsToPlaylist}
+                      onRefreshLibrary={verifyAndPruneInaccessibleTracks}
                       onPlayTrack={(trk) => {
                         void playTrackNow(trk);
                         setActiveScreen('player');
@@ -1497,15 +1734,37 @@ export default function App() {
                       onDeletePlaylist={handleDeletePlaylist}
                       onReorderTracks={handleReorderTracks}
                       onSmartBpmRandomize={handleSmartBpmRandomize}
-                      onRemoveTrackFromPlaylist={(plId, trkId) =>
-                        setPlaylists((prev) =>
-                          prev.map((pl) =>
-                            pl.id === plId
-                              ? { ...pl, trackIds: pl.trackIds.filter((id) => id !== trkId) }
-                              : pl
-                          )
-                        )
-                      }
+                      onRemoveTrackFromPlaylist={(plId, trkId) => {
+                        if (plId === LOVED_PLAYLIST_ID) {
+                          setLovedTrackIds((prev) => prev.filter((id) => id !== trkId));
+                        } else {
+                          setPlaylists((prev) =>
+                            prev.map((pl) =>
+                              pl.id === plId
+                                ? { ...pl, trackIds: pl.trackIds.filter((id) => id !== trkId) }
+                                : pl
+                            )
+                          );
+                        }
+                        setStatusNote('Removed 1 track from playlist (drive files untouched)');
+                      }}
+                      onRemoveTracksFromPlaylist={(plId, trkIds) => {
+                        const removeSet = new Set(trkIds);
+                        if (plId === LOVED_PLAYLIST_ID) {
+                          setLovedTrackIds((prev) => prev.filter((id) => !removeSet.has(id)));
+                        } else {
+                          setPlaylists((prev) =>
+                            prev.map((pl) =>
+                              pl.id === plId
+                                ? { ...pl, trackIds: pl.trackIds.filter((id) => !removeSet.has(id)) }
+                                : pl
+                            )
+                          );
+                        }
+                        setStatusNote(
+                          `Removed ${trkIds.length} track(s) from playlist (drive files untouched)`
+                        );
+                      }}
                       onToggleLoveTrack={handleToggleLoveTrack}
                       onExportPqVault={handleExportPqVault}
                       onImportPqVault={handleImportPqVault}

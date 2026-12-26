@@ -3,19 +3,23 @@ import assert from 'node:assert/strict';
 import {
   bpmDistance,
   buildSmartBpmPlaylist,
+  collectFolderTrackIds,
   computeAutoGainDb,
   computeBeatSyncRatio,
   computeEqCurveDb,
   deduplicateStations,
   detectAudioFormat,
+  filterImportableAudioFiles,
   formatAudioQuality,
   formatDuration,
   groupStationsBy,
+  isStrictSupportedAudioFile,
   normalizeStreamUrl,
   parseStationsCsv,
   parseStationsJson,
   projectLatLngToFlatMap,
   projectLatLngToGlobe,
+  removeTracksFromPlayerState,
   reorderList,
   sanitizeUniqueStations,
   sortAndFilterTracks,
@@ -32,8 +36,11 @@ import {
 import { matchCountryFeature, WORLD_BORDERS, WORLD_COUNTRIES } from './worldAtlasGeo';
 import { COLOR_THEMES } from '../data/themes';
 import {
+  ALL_INITIAL_STATIONS,
   DEFAULT_EQ_BANDS,
+  INITIAL_FOLDERS,
   INITIAL_HAM_STATIONS,
+  INITIAL_PLAYLISTS,
   INITIAL_RADIO_STATIONS,
   INITIAL_TRACKS,
 } from '../data/seedData';
@@ -574,6 +581,76 @@ test('fi1.api.radio-browser.info helpers skip numeric tags, build search queries
   assert.equal(balanced.filter((s) => s.country === 'DZ').length, 4);
   assert.equal(balanced.filter((s) => s.category === 'ham').length, 2);
 });
+
+test('filterImportableAudioFiles strictly imports only FLAC/OGG/MP3/WAV and enforces includeSubfolders', () => {
+  assert.equal(isStrictSupportedAudioFile('song.flac'), true);
+  assert.equal(isStrictSupportedAudioFile('song.ogg'), true);
+  assert.equal(isStrictSupportedAudioFile('song.mp3'), true);
+  assert.equal(isStrictSupportedAudioFile('song.wav'), true);
+  assert.equal(isStrictSupportedAudioFile('song.m4a'), false);
+  assert.equal(isStrictSupportedAudioFile('cover.jpg'), false);
+  assert.equal(isStrictSupportedAudioFile('readme.txt'), false);
+
+  const mockDirFiles = [
+    { name: '01_root.flac', webkitRelativePath: 'Album/01_root.flac' },
+    { name: '02_root.mp3', webkitRelativePath: 'Album/02_root.mp3' },
+    { name: 'cover.png', webkitRelativePath: 'Album/cover.png' },
+    { name: '03_sub.ogg', webkitRelativePath: 'Album/Bonus/03_sub.ogg' },
+    { name: '04_deep.wav', webkitRelativePath: 'Album/Bonus/Live/04_deep.wav' },
+    { name: 'video.mp4', webkitRelativePath: 'Album/Bonus/video.mp4' },
+  ];
+
+  const topOnly = filterImportableAudioFiles(mockDirFiles, false);
+  assert.deepEqual(
+    topOnly.map((f) => f.name),
+    ['01_root.flac', '02_root.mp3']
+  );
+
+  const withSubs = filterImportableAudioFiles(mockDirFiles, true);
+  assert.deepEqual(
+    withSubs.map((f) => f.name),
+    ['01_root.flac', '02_root.mp3', '03_sub.ogg', '04_deep.wav']
+  );
+});
+
+test('collectFolderTrackIds respects includeSubfolders toggle on directory tree', () => {
+  const withoutSubs = collectFolderTrackIds(INITIAL_FOLDERS, ['dir-root'], false);
+  assert.deepEqual(withoutSubs, ['trk-06']);
+
+  const withSubs = collectFolderTrackIds(INITIAL_FOLDERS, ['dir-root'], true);
+  assert.ok(withSubs.includes('trk-06'));
+  assert.ok(withSubs.includes('trk-01'));
+  assert.ok(withSubs.includes('trk-02'));
+  assert.ok(withSubs.includes('trk-04'));
+});
+
+test('removeTracksFromPlayerState removes single and multiple tracks cleanly from player and playlists only', () => {
+  const tracksMap = Object.fromEntries(INITIAL_TRACKS.map((t) => [t.id, t]));
+  const res = removeTracksFromPlayerState(
+    tracksMap,
+    INITIAL_PLAYLISTS,
+    ['trk-01', 'trk-02', 'trk-03'],
+    ['trk-01', 'trk-05']
+  );
+  assert.equal(res.removedCount, 2);
+  assert.equal(res.tracksById['trk-01'], undefined);
+  assert.equal(res.tracksById['trk-05'], undefined);
+  assert.ok(res.tracksById['trk-02']);
+  assert.ok(res.playlists.every((pl) => !pl.trackIds.includes('trk-01') && !pl.trackIds.includes('trk-05')));
+  assert.deepEqual(res.lovedTrackIds, ['trk-02', 'trk-03']);
+});
+
+test('ALL_INITIAL_STATIONS bundles 80+ pre-loaded unique Broadcast and HAM stations with zero duplicate keys', () => {
+  assert.ok(
+    ALL_INITIAL_STATIONS.length >= 80,
+    `Expected >=80 pre-loaded stations, got ${ALL_INITIAL_STATIONS.length}`
+  );
+  const idSet = new Set(ALL_INITIAL_STATIONS.map((s) => s.id.toLowerCase()));
+  assert.equal(idSet.size, ALL_INITIAL_STATIONS.length);
+  assert.ok(ALL_INITIAL_STATIONS.filter((s) => s.category === 'ham').length >= 15);
+  assert.ok(ALL_INITIAL_STATIONS.filter((s) => s.category !== 'ham').length >= 60);
+});
+
 
 
 

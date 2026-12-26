@@ -49,6 +49,7 @@ interface PlayerStageViewProps {
   onFetchCoverOnline: (track: Track) => void;
   queueTracks: Track[];
   onPlayTrack: (track: Track) => void;
+  onRemoveTracksFromPlayer: (trackIds: string[]) => void;
 }
 
 const CURVE_OPTIONS: { id: CrossfadeCurve; label: string }[] = [
@@ -102,9 +103,14 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
   onFetchCoverOnline,
   queueTracks,
   onPlayTrack,
+  onRemoveTracksFromPlayer,
 }) => {
   const [playerSearch, setPlayerSearch] = useState('');
   const [sortBy, setSortBy] = useState<PlayerSortBy>('default');
+  const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
+  const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
+  const [draggingTrackIds, setDraggingTrackIds] = useState<string[]>([]);
+  const [isTrashOver, setIsTrashOver] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const progressRef = useRef({ currentTime, duration, isPlaying, isRadio: Boolean(currentRadio) });
   progressRef.current = { currentTime, duration, isPlaying, isRadio: Boolean(currentRadio) };
@@ -113,6 +119,59 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
     () => sortAndFilterTracks(queueTracks, playerSearch, sortBy),
     [queueTracks, playerSearch, sortBy]
   );
+
+  // Clean up any stale selected IDs when queue updates
+  useEffect(() => {
+    const valid = new Set(queueTracks.map((t) => t.id));
+    setSelectedTrackIds((prev) => {
+      const filtered = prev.filter((id) => valid.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [queueTracks]);
+
+  const toggleTrackSelection = (trackId: string, idx: number, shiftKey: boolean) => {
+    if (shiftKey && lastSelectedIdx !== null) {
+      const start = Math.min(lastSelectedIdx, idx);
+      const end = Math.max(lastSelectedIdx, idx);
+      const rangeIds = visibleTracks.slice(start, end + 1).map((t) => t.id);
+      setSelectedTrackIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+    } else {
+      setSelectedTrackIds((prev) =>
+        prev.includes(trackId) ? prev.filter((id) => id !== trackId) : [...prev, trackId]
+      );
+      setLastSelectedIdx(idx);
+    }
+  };
+
+  const handleDeleteSelected = () => {
+    if (selectedTrackIds.length === 0) return;
+    onRemoveTracksFromPlayer(selectedTrackIds);
+    setSelectedTrackIds([]);
+    setLastSelectedIdx(null);
+  };
+
+  const handleDropOnTrash = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsTrashOver(false);
+    let idsToRemove = draggingTrackIds;
+    if (idsToRemove.length === 0) {
+      try {
+        const raw = e.dataTransfer.getData('application/x-aerison-track-ids');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) idsToRemove = parsed;
+        }
+      } catch {
+        // ignore parse failure
+      }
+    }
+    if (idsToRemove.length > 0) {
+      onRemoveTracksFromPlayer(idsToRemove);
+      setSelectedTrackIds((prev) => prev.filter((id) => !idsToRemove.includes(id)));
+    }
+    setDraggingTrackIds([]);
+  };
 
   const isCurrentLoved = Boolean(currentTrack && !currentRadio && lovedTrackIds.includes(currentTrack.id));
 
@@ -584,17 +643,20 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
         </div>
       </SwFrame>
 
-      {/* Queue & Track Browser with Search, Sort (Artist / Album / Tracks) & Love Icon */}
+      {/* Queue & Track Browser with Search, Sort, Multi-Select Delete & Drag-to-Trash */}
       <SwFrame
-        label="TRACK BROWSER & QUEUE · SEARCH · SORT · DROP FLAC / OGG / MP3 / WAV"
+        label="TRACK BROWSER & QUEUE · SEARCH · SORT · MULTI-SELECT · DRAG TO TRASH"
         rightSlot={
           <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+            {selectedTrackIds.length > 0
+              ? `${selectedTrackIds.length} SELECTED · `
+              : ''}
             {visibleTracks.length} / {queueTracks.length} TRACKS
           </span>
         }
         className="p-3"
       >
-        {/* Search & Sort Controls */}
+        {/* Search, Sort, Multi-Select & Trash Drop Zone Controls */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="relative flex flex-1 min-w-[180px] max-w-sm items-center">
             <KubaiIcons.Search
@@ -612,50 +674,145 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
             />
           </div>
 
-          <div
-            className="flex flex-wrap items-center gap-1 border border-[var(--hairline)] bg-[var(--well-bg)] p-1"
-            role="group"
-            aria-label="Sort player tracks"
-          >
-            <KubaiIcons.SortAlpha size={14} className="mx-1.5 text-[var(--ink-muted)]" />
-            {SORT_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                data-testid={`player-sort-${opt.id}`}
-                onClick={() => setSortBy(opt.id)}
-                className={`min-h-[28px] px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                  sortBy === opt.id
-                    ? 'bg-[rgba(var(--signal-rgb),0.18)] text-[var(--signal)]'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Select All / Delete Selected Controls */}
+            {visibleTracks.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="player-select-all-btn"
+                  onClick={() => {
+                    if (selectedTrackIds.length >= visibleTracks.length) {
+                      setSelectedTrackIds([]);
+                    } else {
+                      setSelectedTrackIds(visibleTracks.map((t) => t.id));
+                    }
+                  }}
+                  className="border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-1 font-mono-tabular text-[11px] text-[var(--ink-muted)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink)] cursor-pointer"
+                >
+                  {selectedTrackIds.length >= visibleTracks.length ? 'Clear Sel' : 'Select All'}
+                </button>
+                {selectedTrackIds.length > 0 && (
+                  <SwKey
+                    size="sm"
+                    variant="danger"
+                    data-testid="player-delete-selected-btn"
+                    onClick={handleDeleteSelected}
+                  >
+                    <KubaiIcons.Trash size={13} />
+                    <span>Remove ({selectedTrackIds.length})</span>
+                  </SwKey>
+                )}
+              </div>
+            )}
+
+            {/* Drag-and-Drop Trash Zone (strictly removes from player, drive files untouched) */}
+            <div
+              data-testid="player-trash-zone"
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                setIsTrashOver(true);
+              }}
+              onDragLeave={() => setIsTrashOver(false)}
+              onDrop={handleDropOnTrash}
+              onClick={() => {
+                if (selectedTrackIds.length > 0) handleDeleteSelected();
+              }}
+              title="Drop track(s) here to remove from player only — audio files on any drive are never deleted"
+              className={`inline-flex items-center gap-1.5 border border-dashed px-2.5 py-1 font-mono-tabular text-[11px] transition-colors ${
+                isTrashOver
+                  ? 'border-[#E15554] bg-[#E15554]/20 text-[#F18B8B]'
+                  : selectedTrackIds.length > 0
+                    ? 'border-[#E15554]/60 bg-[#E15554]/10 text-[#F18B8B] cursor-pointer'
+                    : 'border-[var(--hairline-strong)] bg-[var(--well-bg)] text-[var(--ink-muted)]'
+              }`}
+            >
+              <KubaiIcons.Trash size={13} />
+              <span>
+                {isTrashOver
+                  ? `Drop ${Math.max(1, draggingTrackIds.length)} to remove`
+                  : 'Trash · Player only'}
+              </span>
+            </div>
+
+            <div
+              className="flex flex-wrap items-center gap-1 border border-[var(--hairline)] bg-[var(--well-bg)] p-1"
+              role="group"
+              aria-label="Sort player tracks"
+            >
+              <KubaiIcons.SortAlpha size={14} className="mx-1.5 text-[var(--ink-muted)]" />
+              {SORT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`player-sort-${opt.id}`}
+                  onClick={() => setSortBy(opt.id)}
+                  className={`min-h-[28px] px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    sortBy === opt.id
+                      ? 'bg-[rgba(var(--signal-rgb),0.18)] text-[var(--signal)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
         {visibleTracks.length === 0 ? (
           <div className="flex items-center justify-center py-6 text-xs text-[var(--ink-muted)]">
-            No tracks matched "{playerSearch.trim()}".
+            {playerSearch.trim()
+              ? `No tracks matched "${playerSearch.trim()}".`
+              : 'Queue is empty. Import a folder from File System Explorer or drop audio files.'}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-            {visibleTracks.slice(0, 8).map((trk, idx) => {
+            {visibleTracks.slice(0, 24).map((trk, idx) => {
               const isActive = currentTrack?.id === trk.id && !currentRadio;
+              const isSelected = selectedTrackIds.includes(trk.id);
               const isLoved = lovedTrackIds.includes(trk.id);
               const bpmDelta = currentTrack ? trk.bpm - currentTrack.bpm : 0;
               return (
                 <div
                   key={`${trk.id}-${idx}`}
                   data-testid="player-track-card"
+                  draggable
+                  onDragStart={(e) => {
+                    const ids = isSelected ? selectedTrackIds : [trk.id];
+                    setDraggingTrackIds(ids);
+                    e.dataTransfer.effectAllowed = 'move';
+                    try {
+                      e.dataTransfer.setData('application/x-aerison-track-ids', JSON.stringify(ids));
+                    } catch {
+                      // ignore dataTransfer restrictions
+                    }
+                  }}
+                  onDragEnd={() => {
+                    setDraggingTrackIds([]);
+                    setIsTrashOver(false);
+                  }}
                   className={`flex items-center gap-2 border p-2 transition-colors ${
-                    isActive
-                      ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.1)]'
-                      : 'border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.6)] hover:border-[var(--hairline-strong)]'
+                    isSelected
+                      ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
+                      : isActive
+                        ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.1)]'
+                        : 'border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.6)] hover:border-[var(--hairline-strong)]'
                   }`}
                 >
+                  <input
+                    type="checkbox"
+                    data-testid="player-track-checkbox"
+                    checked={isSelected}
+                    onChange={() => {}}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleTrackSelection(trk.id, idx, e.shiftKey);
+                    }}
+                    aria-label={`Select ${trk.title} for removal`}
+                    className="h-3.5 w-3.5 shrink-0 accent-[var(--signal)] cursor-pointer"
+                  />
                   <button
                     type="button"
                     onClick={() => onPlayTrack(trk)}

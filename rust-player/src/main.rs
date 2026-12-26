@@ -181,12 +181,18 @@ mod desktop_shell {
             return Ok(());
         }
 
-        // Drain request headers
+        // Capture Range header while draining request headers
+        let mut range_header: Option<String> = None;
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
             if n == 0 || line == "\r\n" || line == "\n" {
                 break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("range") {
+                    range_header = Some(v.trim().to_string());
+                }
             }
         }
 
@@ -194,7 +200,16 @@ mod desktop_shell {
             .split_whitespace()
             .nth(1)
             .unwrap_or("/index.html");
-        let path_only = raw_target.split('?').next().unwrap_or("/index.html");
+        let (path_only, query_str) = match raw_target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_target, ""),
+        };
+
+        // Native local filesystem endpoints (lightweight indexing & on-demand streaming; never modifies/deletes files)
+        if path_only.starts_with("/api/fs/") {
+            return handle_fs_api(&mut stream, path_only, query_str, range_header.as_deref());
+        }
+
         let decoded = percent_decode(path_only);
         let rel = decoded.trim_start_matches('/');
         let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -221,6 +236,238 @@ mod desktop_shell {
         stream.write_all(bytes)?;
         stream.flush()?;
         Ok(())
+    }
+
+    fn query_param(query: &str, key: &str) -> Option<String> {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == key {
+                    return Some(percent_decode(&v.replace('+', " ")));
+                }
+            }
+        }
+        None
+    }
+
+    fn supported_audio_format(path: &std::path::Path) -> Option<&'static str> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "flac" => Some("FLAC"),
+            "ogg" | "oga" => Some("OGG"),
+            "mp3" => Some("MP3"),
+            "wav" => Some("WAV"),
+            _ => None,
+        }
+    }
+
+    fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.flush()
+    }
+
+    fn handle_fs_api(
+        stream: &mut TcpStream,
+        path_only: &str,
+        query: &str,
+        range_header: Option<&str>,
+    ) -> std::io::Result<()> {
+        match path_only {
+            "/api/fs/drives" => {
+                let mut drives = Vec::<serde_json::Value>::new();
+                #[cfg(target_os = "windows")]
+                {
+                    for letter in b'A'..=b'Z' {
+                        let root = format!("{}:\\", letter as char);
+                        if std::path::Path::new(&root).exists() {
+                            drives.push(serde_json::json!({
+                                "id": format!("native-{}", (letter as char).to_ascii_lowercase()),
+                                "label": format!("{}:\\ Drive", letter as char),
+                                "path": root,
+                                "kind": "native"
+                            }));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if let Some(home) = std::env::var_os("HOME") {
+                        let home_str = home.to_string_lossy().to_string();
+                        drives.push(serde_json::json!({
+                            "id": "native-home",
+                            "label": "Home",
+                            "path": home_str,
+                            "kind": "native"
+                        }));
+                    }
+                    drives.push(serde_json::json!({
+                        "id": "native-root",
+                        "label": "/ Root",
+                        "path": "/",
+                        "kind": "native"
+                    }));
+                    for mount_root in ["/Volumes", "/mnt", "/media"] {
+                        if let Ok(entries) = std::fs::read_dir(mount_root) {
+                            for entry in entries.flatten() {
+                                let p = entry.path();
+                                if p.is_dir() {
+                                    let name = entry.file_name().to_string_lossy().to_string();
+                                    drives.push(serde_json::json!({
+                                        "id": format!("native-{}", name.to_ascii_lowercase()),
+                                        "label": name,
+                                        "path": p.to_string_lossy().to_string(),
+                                        "kind": "native"
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+                let json = serde_json::to_string(&drives).unwrap_or_else(|_| "[]".to_string());
+                write_json_response(stream, "200 OK", &json)
+            }
+            "/api/fs/list" => {
+                let Some(dir_path) = query_param(query, "path") else {
+                    return write_json_response(stream, "400 Bad Request", r#"{"error":"missing path"}"#);
+                };
+                let recursive = query_param(query, "recursive")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                let root = std::path::PathBuf::from(&dir_path);
+                let mut dirs = Vec::<serde_json::Value>::new();
+                let mut files = Vec::<serde_json::Value>::new();
+                let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.clone(), 0)];
+                let max_files = 4000usize;
+                let max_depth = if recursive { 8 } else { 0 };
+
+                while let Some((current, depth)) = stack.pop() {
+                    if files.len() >= max_files {
+                        break;
+                    }
+                    let Ok(entries) = std::fs::read_dir(&current) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        if p.is_dir() {
+                            if depth == 0 {
+                                dirs.push(serde_json::json!({
+                                    "name": name,
+                                    "path": p.to_string_lossy().to_string()
+                                }));
+                            }
+                            if recursive && depth < max_depth {
+                                stack.push((p, depth + 1));
+                            }
+                        } else if p.is_file() {
+                            if let Some(fmt) = supported_audio_format(&p) {
+                                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                files.push(serde_json::json!({
+                                    "name": name,
+                                    "path": p.to_string_lossy().to_string(),
+                                    "size": size,
+                                    "format": fmt
+                                }));
+                                if files.len() >= max_files {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let payload = serde_json::json!({
+                    "path": dir_path,
+                    "dirs": dirs,
+                    "files": files
+                });
+                write_json_response(stream, "200 OK", &payload.to_string())
+            }
+            "/api/fs/exists" => {
+                let Some(file_path) = query_param(query, "path") else {
+                    return write_json_response(stream, "400 Bad Request", r#"{"exists":false}"#);
+                };
+                let p = std::path::Path::new(&file_path);
+                let exists = p.is_file() && supported_audio_format(p).is_some();
+                write_json_response(
+                    stream,
+                    "200 OK",
+                    if exists { r#"{"exists":true}"# } else { r#"{"exists":false}"# },
+                )
+            }
+            "/api/fs/stream" => {
+                use std::io::{Read, Seek, SeekFrom};
+                let Some(file_path) = query_param(query, "path") else {
+                    return write_json_response(stream, "400 Bad Request", r#"{"error":"missing path"}"#);
+                };
+                let p = std::path::Path::new(&file_path);
+                if !p.is_file() || supported_audio_format(p).is_none() {
+                    return write_json_response(stream, "404 Not Found", r#"{"error":"file not accessible"}"#);
+                }
+                let Ok(mut file) = std::fs::File::open(p) else {
+                    return write_json_response(stream, "404 Not Found", r#"{"error":"cannot open file"}"#);
+                };
+                let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let content_type = mime_for_path(&file_path);
+
+                let (start, end, is_partial) = if let Some(rh) = range_header {
+                    if let Some(spec) = rh.strip_prefix("bytes=") {
+                        let mut parts = spec.split('-');
+                        let s = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                        let e = parts
+                            .next()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or_else(|| total_len.saturating_sub(1));
+                        let clamped_end = e.min(total_len.saturating_sub(1));
+                        if s <= clamped_end && total_len > 0 {
+                            (s, clamped_end, true)
+                        } else {
+                            (0, total_len.saturating_sub(1), false)
+                        }
+                    } else {
+                        (0, total_len.saturating_sub(1), false)
+                    }
+                } else {
+                    (0, total_len.saturating_sub(1), false)
+                };
+
+                let chunk_len = if total_len == 0 { 0 } else { end - start + 1 };
+                let header = if is_partial {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total_len}\r\nContent-Length: {chunk_len}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total_len}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                stream.write_all(header.as_bytes())?;
+                if chunk_len > 0 {
+                    let _ = file.seek(SeekFrom::Start(start));
+                    let mut remaining = chunk_len;
+                    let mut buf = [0u8; 65536];
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(buf.len());
+                        let n = file.read(&mut buf[..to_read])?;
+                        if n == 0 {
+                            break;
+                        }
+                        stream.write_all(&buf[..n])?;
+                        remaining -= n as u64;
+                    }
+                }
+                stream.flush()
+            }
+            _ => write_json_response(stream, "404 Not Found", r#"{"error":"unknown fs endpoint"}"#),
+        }
     }
 
     fn percent_decode(input: &str) -> String {
@@ -280,7 +527,7 @@ mod desktop_shell {
             "application/wasm"
         } else if lower.ends_with(".mp3") {
             "audio/mpeg"
-        } else if lower.ends_with(".ogg") {
+        } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
             "audio/ogg"
         } else if lower.ends_with(".wav") {
             "audio/wav"

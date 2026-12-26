@@ -26,9 +26,22 @@ export interface Track {
   loudnessLufs?: number; // Integrated loudness in LUFS for Auto-Gain normalization
   coverUrl?: string;
   coverSource?: 'embedded' | 'internet' | 'bundled';
-  sourceUrl?: string; // ObjectURL for dropped/imported files
+  sourceUrl?: string; // Lazy ObjectURL or native /api/fs/stream URL (never stores full audio bytes)
   filePath: string;
   synthSeed?: number; // For built-in audiophile demo synthesis
+  isLocalImport?: boolean; // Reference-only imported local track
+  nativePath?: string; // OS filesystem path on native Rust desktop
+  fileHandleKey?: string; // IndexedDB FileSystemFileHandle key in web browser
+  driveId?: string; // Source drive id
+  fileSizeBytes?: number; // Lightweight byte size metadata
+}
+
+export interface DriveInfo {
+  id: string;
+  label: string;
+  path: string;
+  kind: 'native' | 'mounted' | 'virtual';
+  freeSpaceHint?: string;
 }
 
 export interface PqVaultPayload {
@@ -68,6 +81,8 @@ export interface VirtualFolderNode {
   trackIds: string[];
   children?: VirtualFolderNode[];
   isRealImport?: boolean;
+  driveId?: string;
+  isNativeDir?: boolean;
 }
 
 export type RadioProtocol = 'Icecast 2' | 'Shoutcast v2' | 'Shoutcast v1' | 'HTTP Audio';

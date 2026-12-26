@@ -427,6 +427,7 @@ export function validateStationInput(input: StationFormInput): Record<string, st
 
 /**
  * Estimates audio format from filename extension for drag-and-drop & directory import.
+ * Strictly accepts FLAC, OGG (.ogg / .oga), MP3, and WAV files.
  */
 export function detectAudioFormat(fileName: string): Track['format'] | null {
   const ext = fileName.split('.').pop()?.toLowerCase();
@@ -435,16 +436,124 @@ export function detectAudioFormat(fileName: string): Track['format'] | null {
       return 'FLAC';
     case 'ogg':
     case 'oga':
-    case 'opus':
       return 'OGG';
     case 'mp3':
       return 'MP3';
     case 'wav':
-    case 'wave':
       return 'WAV';
     default:
       return null;
   }
+}
+
+/**
+ * Strictly validates that a filename is one of the 4 supported local audio formats:
+ * FLAC, OGG (.ogg/.oga), MP3, or WAV.
+ */
+export function isStrictSupportedAudioFile(fileName: string): boolean {
+  return detectAudioFormat(fileName) !== null;
+}
+
+/**
+ * Filters a list of candidate files to strictly FLAC, OGG, MP3, and WAV,
+ * and enforces the `includeSubfolders` toggle based on relative path depth.
+ * Example:
+ * - "Music/track.flac" -> depth 1 inside selected root "Music" (included always)
+ * - "Music/SubDir/track.flac" -> nested sub-folder (included ONLY when includeSubfolders === true)
+ */
+export function filterImportableAudioFiles<
+  T extends { name: string; webkitRelativePath?: string; relativePath?: string },
+>(files: T[], includeSubfolders: boolean): T[] {
+  return files.filter((file) => {
+    if (!isStrictSupportedAudioFile(file.name)) return false;
+    if (includeSubfolders) return true;
+    const rel = (file.relativePath ?? file.webkitRelativePath ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!rel) return true;
+    const segments = rel.split('/').filter(Boolean);
+    // "RootFolder/song.mp3" has 2 segments -> direct child of selected folder.
+    // "RootFolder/SubFolder/song.mp3" has >=3 segments -> inside a sub-folder.
+    return segments.length <= 2;
+  });
+}
+
+/**
+ * Collects track IDs from selected explorer folder nodes, respecting the `includeSubfolders` option.
+ */
+export function collectFolderTrackIds(
+  folders: Array<{ id: string; trackIds: string[]; children?: Array<{ id: string; trackIds: string[]; children?: unknown[] }> }>,
+  selectedFolderIds: string[],
+  includeSubfolders: boolean
+): string[] {
+  const selectedSet = new Set(selectedFolderIds);
+  const out = new Set<string>();
+
+  const visit = (
+    node: { id: string; trackIds: string[]; children?: unknown[] },
+    ancestorSelected: boolean
+  ) => {
+    const selfSelected = selectedSet.has(node.id);
+    const active = selfSelected || (includeSubfolders && ancestorSelected);
+    if (active) {
+      node.trackIds.forEach((tid) => out.add(tid));
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        visit(child as { id: string; trackIds: string[]; children?: unknown[] }, active);
+      }
+    }
+  };
+
+  for (const root of folders) {
+    visit(root, false);
+  }
+  return Array.from(out);
+}
+
+/**
+ * Removes track IDs strictly from player memory (tracks map, playlists, loved tracks, folders).
+ * NEVER touches or deletes audio files on any physical or virtual drive.
+ */
+export function removeTracksFromPlayerState<
+  P extends { id: string; trackIds: string[] },
+>(
+  tracksById: Record<string, Track>,
+  playlists: P[],
+  lovedTrackIds: string[],
+  trackIdsToRemove: string[]
+): {
+  tracksById: Record<string, Track>;
+  playlists: P[];
+  lovedTrackIds: string[];
+  removedCount: number;
+} {
+  const removeSet = new Set(trackIdsToRemove);
+  if (removeSet.size === 0) {
+    return { tracksById, playlists, lovedTrackIds, removedCount: 0 };
+  }
+
+  let removedCount = 0;
+  const nextTracks: Record<string, Track> = {};
+  for (const [id, trk] of Object.entries(tracksById)) {
+    if (removeSet.has(id)) {
+      removedCount += 1;
+    } else {
+      nextTracks[id] = trk;
+    }
+  }
+
+  const nextPlaylists = playlists.map((pl) => ({
+    ...pl,
+    trackIds: pl.trackIds.filter((id) => !removeSet.has(id)),
+  }));
+
+  const nextLoved = lovedTrackIds.filter((id) => !removeSet.has(id));
+
+  return {
+    tracksById: nextTracks,
+    playlists: nextPlaylists,
+    lovedTrackIds: nextLoved,
+    removedCount,
+  };
 }
 
 /**

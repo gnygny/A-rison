@@ -387,5 +387,28 @@ export const KubaiIcons = {
       <path d="M5 15.5v-7M8.5 17.5v-11M12 14.5v-5M15.5 16v-8M19 14v-4" />
     </svg>
   ),
+  HardDrive: ({ size = 18, className }: KubaiIconProps) => (
+    <svg {...baseProps(size, className)}>
+      <path d="M4.5 14h15l-1.8-7.2A1.6 1.6 0 0 0 16.1 5.5H7.9a1.6 1.6 0 0 0-1.6 1.3L4.5 14Z" />
+      <rect x="4.5" y="14" width="15" height="4.8" rx="1.2" />
+      <circle cx="8" cy="16.4" r="0.8" fill="currentColor" />
+      <path d="M13 16.4h3.5" />
+    </svg>
+  ),
+  SubFolder: ({ size = 18, className }: KubaiIconProps) => (
+    <svg {...baseProps(size, className)}>
+      <path d="M5.5 4.5v9.5a2 2 0 0 0 2 2h3" />
+      <path d="M5.5 9.5h4.5" />
+      <rect x="10.5" y="7" width="9" height="5" rx="1" />
+      <rect x="10.5" y="13.5" width="9" height="5" rx="1" />
+    </svg>
+  ),
+  Spinner: ({ size = 16, className }: KubaiIconProps) => (
+    <svg {...baseProps(size, className)}>
+      <circle cx="12" cy="12" r="8.5" strokeOpacity="0.22" />
+      <path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5" />
+    </svg>
+  ),
 };
+
 
