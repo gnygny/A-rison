@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Aerison" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/aerison_obsidian</item>
+        <item name="android:statusBarColor">@color/aerison_obsidian</item>
+        <item name="android:navigationBarColor">@color/aerison_obsidian</item>
+        <item name="colorPrimary">@color/aerison_signal</item>
+        <item name="colorPrimaryDark">@color/aerison_obsidian</item>
+        <item name="colorAccent">@color/aerison_signal</item>
+    </style>
+</resources>

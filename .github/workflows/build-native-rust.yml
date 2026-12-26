@@ -52,15 +52,16 @@ jobs:
           "portable=true" | Out-File -FilePath dist-portable/aerison.portable.ini -Encoding utf8
           Compress-Archive -Path dist-portable/* -DestinationPath ../aerison-windows-x64-portable.zip -Force
 
-      - name: Build Windows MSI Installer (WiX)
+      - name: Build Windows MSI Installer (WiX v5.0.2)
         working-directory: rust-player
         shell: pwsh
         run: |
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-            dotnet tool install --global wix
-          }
-          wix build wix/aerison.wxs -arch x64 -d ExePath=target/x86_64-pc-windows-msvc/release/aerison.exe -o ../aerison-windows-x64-setup.msi
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path .wix-tools) { Remove-Item -Recurse -Force .wix-tools }
+          dotnet tool install wix --version 5.0.2 --tool-path .wix-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\.wix-tools\wix.exe build wix/aerison.wxs -arch x64 -d ExePath=target/x86_64-pc-windows-msvc/release/aerison.exe -o ../aerison-windows-x64-setup.msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows Portable Artifact
         uses: actions/upload-artifact@v4
@@ -152,18 +153,22 @@ jobs:
           name: aerison-linux-x64
           path: aerison-linux-x64.tar.gz
 
-  # 4. Android Native Rust Core (arm64-v8a via cargo-ndk)
+  # 4. Android ARM64 Installable APK (Native Rust Core + Web Assets + Adaptive Icons)
   build-android:
-    name: Android ARM64 Native Rust Library
+    name: Android ARM64 APK (Native Rust + Gradle)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust-player
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -171,20 +176,40 @@ jobs:
         with:
           workspaces: rust-player
 
+      - name: Build frontend bundle and embed into Android assets
+        run: |
+          if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
+          npm run build
+          rm -rf android-app/app/src/main/assets
+          cp -R dist android-app/app/src/main/assets
+
       - name: Install cargo-ndk and build libaerison_core.so
+        working-directory: rust-player
         run: |
           if [ -z "${ANDROID_NDK_HOME:-}" ]; then
             export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
           fi
           echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
           cargo install cargo-ndk --locked
-          cargo ndk -t arm64-v8a -o ../android-jniLibs build --release --lib --no-default-features --features android-native
+          cargo ndk -t arm64-v8a -o ../android-app/app/src/main/jniLibs build --release --lib --no-default-features --features android-native
 
-      - name: Upload Android Native Artifact
+      - name: Build signed Android ARM64 APK
+        working-directory: android-app
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../aerison-android-arm64.apk
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aerison-android-arm64-apk
+          path: aerison-android-arm64.apk
+
+      - name: Upload Android Native JNI Library Artifact
         uses: actions/upload-artifact@v4
         with:
           name: aerison-android-arm64-jniLibs
-          path: android-jniLibs
+          path: android-app/app/src/main/jniLibs
 
   # 5. Automated GitHub Release on Tag Push
   release:

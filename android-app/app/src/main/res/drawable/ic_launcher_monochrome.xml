@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer concentric precision audio ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,24 A30,30 0 1,0 75.2,32.8"
+        android:strokeWidth="4.5"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Inner turntable / transducer ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,34 A20,20 0 1,0 68.1,39.9"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Precision soundwave needle -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37,54 L43,54 L46.5,46 L50.5,61 L54.5,44 L58.5,62 L62,54 L71,54"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Stylus pointer -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,54 L74,34"
+        android:strokeWidth="3.6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+</vector>
