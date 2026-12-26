@@ -1218,3 +1218,171 @@ export function parseStationsCsv(
   return { stations, analysis };
 }
 
+function parseExtInfLine(rawLine: string): {
+  title: string;
+  attrs: Record<string, string>;
+} {
+  const payload = rawLine.replace(/^#EXTINF:\s*/i, '');
+  let inQuotes = false;
+  let commaIdx = -1;
+  for (let i = 0; i < payload.length; i++) {
+    const ch = payload[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      commaIdx = i;
+      break;
+    }
+  }
+  const headerPart = commaIdx >= 0 ? payload.slice(0, commaIdx) : payload;
+  const title = commaIdx >= 0 ? payload.slice(commaIdx + 1).trim() : '';
+  const attrs: Record<string, string> = {};
+
+  const attrRegex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRegex.exec(headerPart)) !== null) {
+    const key = match[1].toLowerCase();
+    const val = (match[2] ?? match[3] ?? match[4] ?? '').trim();
+    if (val) attrs[key] = val;
+  }
+
+  return { title, attrs };
+}
+
+/**
+ * Analyzes and parses M3U / M3U8 internet radio playlists (both Extended #EXTM3U with
+ * #EXTINF attributes / #EXTGRP tags and plain-URL M3U lists) into normalized RadioStation records.
+ */
+export function parseStationsM3u(
+  text: string,
+  defaultCategory: RadioCategory = 'broadcast'
+): { stations: RadioStation[]; analysis?: StationImportAnalysis; error?: string } {
+  const cleanText = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const rawLines = cleanText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (rawLines.length === 0) {
+    return { stations: [], error: 'Provide M3U/M3U8 playlist content or choose an .m3u / .m3u8 file.' };
+  }
+
+  const hasExtM3u = rawLines.some((l) => /^#EXTM3U/i.test(l) || /^#EXTINF:/i.test(l));
+  const detectedFields = new Set<string>(['streamURL']);
+  const stations: RadioStation[] = [];
+
+  let pendingTitle = '';
+  let pendingAttrs: Record<string, string> = {};
+  let pendingGroup = '';
+  let totalEntries = 0;
+  let skippedInvalidCount = 0;
+
+  for (const line of rawLines) {
+    if (/^#EXTINF:/i.test(line)) {
+      const parsed = parseExtInfLine(line);
+      pendingTitle = parsed.title;
+      pendingAttrs = parsed.attrs;
+      if (parsed.title) detectedFields.add('title');
+      Object.keys(parsed.attrs).forEach((k) => detectedFields.add(k));
+      continue;
+    }
+
+    if (/^#EXTGRP:/i.test(line)) {
+      pendingGroup = line.replace(/^#EXTGRP:\s*/i, '').trim();
+      if (pendingGroup) detectedFields.add('group');
+      continue;
+    }
+
+    if (line.startsWith('#')) {
+      // Ignore #EXTM3U, #EXTVLCOPT, #EXT-X-*, and plain comments
+      continue;
+    }
+
+    totalEntries += 1;
+
+    if (!isHttpUrl(line)) {
+      skippedInvalidCount += 1;
+      pendingTitle = '';
+      pendingAttrs = {};
+      pendingGroup = '';
+      continue;
+    }
+
+    const displayName = pendingTitle || pendingAttrs['tvg-name'] || pendingAttrs.name || '';
+    const groupTitle = pendingAttrs['group-title'] || pendingGroup || pendingAttrs.genre || '';
+    const countryAttr =
+      pendingAttrs['tvg-country'] ||
+      pendingAttrs.country ||
+      pendingAttrs.countrycode ||
+      pendingAttrs['country-code'] ||
+      '';
+    const langAttr =
+      pendingAttrs['tvg-language'] ||
+      pendingAttrs.language ||
+      pendingAttrs.lang ||
+      '';
+
+    // Extract optional bitrate / frequency hints from title when not explicitly provided as attributes
+    const titleBitrateMatch = displayName.match(/\b(\d{2,4})\s*(?:kbps|kbit|k)\b/i);
+    const titleFreqMatch = displayName.match(/\b(\d{1,4}\.\d{1,4}\s*(?:MHz|kHz))\b/i);
+    const titleCodecMatch = displayName.match(/\b(FLAC|OPUS|OGG|AAC|MP3|WAV)\b/i);
+
+    const hamHint =
+      /\b(ham|amateur|repeater|websdr|vhf|uhf|hf band|dmr)\b/i.test(`${groupTitle} ${displayName}`) ||
+      Boolean(pendingAttrs.callsign || pendingAttrs.freq || pendingAttrs.frequency);
+
+    const record: Record<string, unknown> = {
+      id: pendingAttrs['tvg-id'] || pendingAttrs.id || undefined,
+      name: displayName,
+      streamURL: line,
+      genre: groupTitle || undefined,
+      country: countryAttr || undefined,
+      city: pendingAttrs.city || pendingAttrs.qth || pendingAttrs.location || undefined,
+      language: langAttr || undefined,
+      bitrate: pendingAttrs.bitrate || pendingAttrs.kbps || (titleBitrateMatch ? titleBitrateMatch[1] : undefined),
+      codec: pendingAttrs.codec || pendingAttrs.format || (titleCodecMatch ? titleCodecMatch[1] : undefined),
+      homepage: pendingAttrs.homepage || pendingAttrs.website || pendingAttrs['tvg-url'] || undefined,
+      lat: pendingAttrs.lat || pendingAttrs.latitude || undefined,
+      lng: pendingAttrs.lng || pendingAttrs.lon || pendingAttrs.longitude || undefined,
+      callsign: pendingAttrs.callsign || pendingAttrs['call-sign'] || undefined,
+      frequencyMhz: pendingAttrs.freq || pendingAttrs.frequency || (hamHint && titleFreqMatch ? titleFreqMatch[1] : undefined),
+      modulation: pendingAttrs.mode || pendingAttrs.modulation || undefined,
+      category:
+        pendingAttrs.category ||
+        (hamHint ? 'ham' : defaultCategory),
+    };
+
+    const st = normalizeImportedStation(record, totalEntries - 1, defaultCategory);
+    if (st) {
+      stations.push(st);
+    } else {
+      skippedInvalidCount += 1;
+    }
+
+    pendingTitle = '';
+    pendingAttrs = {};
+    pendingGroup = '';
+  }
+
+  const analysis: StationImportAnalysis = {
+    detectedStructure: hasExtM3u ? 'Extended M3U (#EXTM3U)' : 'Plain M3U URL List',
+    totalRecords: totalEntries,
+    validCount: stations.length,
+    skippedInvalidCount,
+    detectedFields: Array.from(detectedFields).slice(0, 10),
+    broadcastCount: stations.filter((s) => (s.category ?? 'broadcast') === 'broadcast').length,
+    hamCount: stations.filter((s) => s.category === 'ham').length,
+  };
+
+  if (stations.length === 0) {
+    return {
+      stations: [],
+      analysis,
+      error: 'No valid http/https radio stream URLs found in M3U playlist.',
+    };
+  }
+
+  return { stations, analysis };
+}
+
+

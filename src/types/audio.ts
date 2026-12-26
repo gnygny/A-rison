@@ -25,7 +25,7 @@ export interface Track {
   bitDepth?: number;
   loudnessLufs?: number; // Integrated loudness in LUFS for Auto-Gain normalization
   coverUrl?: string;
-  coverSource?: 'embedded' | 'internet' | 'bundled';
+  coverSource?: 'embedded' | 'internet' | 'bundled' | 'cached' | 'neutral';
   sourceUrl?: string; // Lazy ObjectURL or native /api/fs/stream URL (never stores full audio bytes)
   filePath: string;
   synthSeed?: number; // For built-in audiophile demo synthesis

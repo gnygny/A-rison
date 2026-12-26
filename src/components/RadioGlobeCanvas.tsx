@@ -25,6 +25,7 @@ import { KubaiIcons } from './KubaiIcons';
 interface RadioGlobeCanvasProps {
   stations: RadioStation[];
   activeStationId: string | null;
+  isPlaying?: boolean;
   selectedStationId: string | null;
   onSelectStation: (station: RadioStation) => void;
   onPlayStation: (station: RadioStation) => void;
@@ -146,6 +147,7 @@ function projectFlatPoint(
 export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
   stations,
   activeStationId,
+  isPlaying = false,
   selectedStationId,
   onSelectStation,
   onPlayStation,
@@ -1225,15 +1227,36 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
                 : ` · ${globeView.zoom.toFixed(1)}x`}
             </div>
           </div>
-          <SwKey
-            size="sm"
-            variant="primary"
-            aria-label={`Tune in to ${focusedStation.name}`}
-            onClick={() => onPlayStation(focusedStation)}
-          >
-            <KubaiIcons.Play size={14} />
-            <span>Tune In</span>
-          </SwKey>
+          {(() => {
+            const isFocusedPlaying = Boolean(
+              focusedStation.id === activeStationId && isPlaying
+            );
+            return (
+              <SwKey
+                size="sm"
+                variant="primary"
+                data-testid="globe-station-play-toggle"
+                aria-label={
+                  isFocusedPlaying
+                    ? `Stop radio station ${focusedStation.name}`
+                    : `Tune in to ${focusedStation.name}`
+                }
+                onClick={() => onPlayStation(focusedStation)}
+              >
+                {isFocusedPlaying ? (
+                  <>
+                    <KubaiIcons.Stop size={14} />
+                    <span>Stop</span>
+                  </>
+                ) : (
+                  <>
+                    <KubaiIcons.Play size={14} />
+                    <span>Tune In</span>
+                  </>
+                )}
+              </SwKey>
+            );
+          })()}
         </div>
       )}
     </div>

@@ -14,6 +14,7 @@ import {
   isDuplicateStation,
   parseStationsCsv,
   parseStationsJson,
+  parseStationsM3u,
   validateStationInput,
   type StationImportAnalysis,
 } from '../utils/audioLogic';
@@ -28,6 +29,7 @@ import { RadioGlobeCanvas } from './RadioGlobeCanvas';
 interface RadioViewProps {
   stations: RadioStation[];
   activeStationId: string | null;
+  isPlaying: boolean;
   onPlayStation: (station: RadioStation) => void;
   onAddStation: (station: RadioStation) => boolean;
   onBulkAddStations: (stations: RadioStation[]) => { added: number; skipped: number };
@@ -112,9 +114,24 @@ const SAMPLE_HAM_JSON = JSON.stringify(
 const SAMPLE_HAM_CSV = `name,streamURL,category,callsign,frequencyMhz,modulation,genre,country,city,language,bitrate,codec,lat,lng
 "VE3TOR Toronto VHF Repeater",https://sdr.ve3tor.ca/vhf.mp3,ham,VE3TOR,146.940 MHz,FM,2m VHF Repeater,CA,Toronto,en,64,MP3,43.6532,-79.3832`;
 
+const SAMPLE_M3U = `#EXTM3U
+#EXTINF:-1 tvg-country="FR" tvg-language="French" group-title="Jazz" bitrate="192" codec="AAC",TSF Jazz Paris (192k AAC)
+https://tsfjazz.ice.infomaniak.ch/tsfjazz-high.mp3
+#EXTINF:-1 tvg-country="GB" tvg-language="English" group-title="Electronic" bitrate="320" codec="MP3",Rinse FM London
+https://admin.stream.rinse.fm/proxy/rinse_uk/stream
+#EXTINF:-1 tvg-country="CH" tvg-language="French" group-title="Eclectic" bitrate="128" codec="MP3",Couleur 3 RTS Lausanne
+https://stream.srg-ssr.ch/m/couleur3/mp3_128`;
+
+const SAMPLE_HAM_M3U = `#EXTM3U
+#EXTINF:-1 callsign="HB9GL" freq="145.775 MHz" mode="FM" tvg-country="CH" tvg-language="German" city="Glarus" group-title="2m VHF Repeater" bitrate="64" codec="MP3",HB9GL Alpine 2m Repeater (145.775 MHz FM)
+https://sdr.hb9gl.ch/stream/145775.mp3
+#EXTINF:-1 callsign="K6KPH" freq="14.050 MHz" mode="CW" tvg-country="US" tvg-language="English" city="Point Reyes, CA" group-title="20m HF CW" bitrate="64" codec="MP3",K6KPH Maritime Amateur CW Monitor (14.050 MHz)
+https://sdr.k6kph.org/stream/20m-cw.mp3`;
+
 export const RadioView: React.FC<RadioViewProps> = ({
   stations,
   activeStationId,
+  isPlaying,
   onPlayStation,
   onAddStation,
   onBulkAddStations,
@@ -143,7 +160,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
 
   // Add / Edit modal form state
   const [formOpen, setFormOpen] = useState<'add' | 'edit' | null>(null);
-  const [addTab, setAddTab] = useState<'single' | 'api' | 'json' | 'csv'>('single');
+  const [addTab, setAddTab] = useState<'single' | 'api' | 'json' | 'csv' | 'm3u'>('single');
   const [importCategory, setImportCategory] = useState<RadioCategory>('broadcast');
   const [importDraft, setImportDraft] = useState('');
   const [importFileInfo, setImportFileInfo] = useState<{ name: string; sizeBytes: number } | null>(
@@ -151,6 +168,8 @@ export const RadioView: React.FC<RadioViewProps> = ({
   );
   const [isDraggingImportFile, setIsDraggingImportFile] = useState(false);
   const [importError, setImportError] = useState('');
+  const [isImportingBulk, setIsImportingBulk] = useState(false);
+  const [importBusyLabel, setImportBusyLabel] = useState('');
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Live fi1.api.radio-browser.info API Search & Import state
@@ -243,7 +262,9 @@ export const RadioView: React.FC<RadioViewProps> = ({
     const res =
       addTab === 'json'
         ? parseStationsJson(importDraft, importCategory)
-        : parseStationsCsv(importDraft, importCategory);
+        : addTab === 'm3u'
+          ? parseStationsM3u(importDraft, importCategory)
+          : parseStationsCsv(importDraft, importCategory);
     const dedup = deduplicateStations(res.stations, stations);
     return {
       stations: res.stations,
@@ -255,9 +276,9 @@ export const RadioView: React.FC<RadioViewProps> = ({
     };
   }, [importDraft, addTab, importCategory, stations]);
 
-  const openAddForm = () => {
+  const openAddForm = (initialTab: 'single' | 'api' | 'json' | 'csv' | 'm3u' = 'single') => {
     setFormErrors({});
-    setAddTab('single');
+    setAddTab(initialTab);
     setImportCategory(activeCategory);
     setImportDraft('');
     setImportFileInfo(null);
@@ -416,46 +437,78 @@ export const RadioView: React.FC<RadioViewProps> = ({
     setFormOpen(null);
   };
 
-  const handleBulkImportSubmit = (e: React.FormEvent) => {
+  const handleBulkImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isImportingBulk) return;
     if (!importDraft.trim()) {
       setImportError(`Paste or upload a ${addTab.toUpperCase()} file first.`);
       return;
     }
-    const result =
-      addTab === 'json'
-        ? parseStationsJson(importDraft, importCategory)
-        : parseStationsCsv(importDraft, importCategory);
-    if (result.error || result.stations.length === 0) {
-      setImportError(result.error ?? 'No valid radio stations found.');
-      return;
+    setIsImportingBulk(true);
+    setImportBusyLabel(`Importing ${addTab.toUpperCase()} stations...`);
+    setImportError('');
+    try {
+      // Yield a paint frame so the left-side spinner renders visibly during parsing & bulk insert
+      await new Promise((resolve) => window.setTimeout(resolve, 140));
+      const result =
+        addTab === 'json'
+          ? parseStationsJson(importDraft, importCategory)
+          : addTab === 'm3u'
+            ? parseStationsM3u(importDraft, importCategory)
+            : parseStationsCsv(importDraft, importCategory);
+      if (result.error || result.stations.length === 0) {
+        setImportError(result.error ?? 'No valid radio stations found.');
+        return;
+      }
+      const stats = onBulkAddStations(result.stations);
+      if (stats.added === 0) {
+        setImportError(`All ${stats.skipped} station(s) are duplicates and were skipped.`);
+        return;
+      }
+      const firstCat = result.stations[0].category ?? importCategory;
+      setActiveCategory(firstCat);
+      setSelectedStationId(result.stations[0].id);
+      setSyncMessage(
+        `Imported ${stats.added} ${firstCat === 'ham' ? 'HAM' : 'Radio'} station(s)${
+          stats.skipped > 0 ? ` · ${stats.skipped} duplicate(s) skipped` : ''
+        }`
+      );
+      window.setTimeout(() => setSyncMessage(''), 4500);
+      setFormOpen(null);
+    } finally {
+      setIsImportingBulk(false);
+      setImportBusyLabel('');
     }
-    const stats = onBulkAddStations(result.stations);
-    if (stats.added === 0) {
-      setImportError(`All ${stats.skipped} station(s) are duplicates and were skipped.`);
-      return;
-    }
-    setActiveCategory(importCategory);
-    setSelectedStationId(result.stations[0].id);
-    setSyncMessage(
-      `Imported ${stats.added} ${importCategory === 'ham' ? 'HAM' : 'Radio'} station(s)${
-        stats.skipped > 0 ? ` · ${stats.skipped} duplicate(s) skipped` : ''
-      }`
-    );
-    window.setTimeout(() => setSyncMessage(''), 4500);
-    setFormOpen(null);
   };
 
   const loadImportFile = async (file: File) => {
-    const text = await file.text();
-    setImportDraft(text);
-    setImportFileInfo({ name: file.name, sizeBytes: file.size });
+    setIsImportingBulk(true);
+    setImportBusyLabel(`Reading ${file.name}...`);
     setImportError('');
-    const lower = file.name.toLowerCase();
-    if (lower.endsWith('.csv') || lower.endsWith('.tsv') || lower.endsWith('.txt')) {
-      setAddTab('csv');
-    } else if (lower.endsWith('.json') || lower.endsWith('.geojson') || lower.endsWith('.ndjson')) {
-      setAddTab('json');
+    try {
+      const [text] = await Promise.all([
+        file.text(),
+        new Promise((resolve) => window.setTimeout(resolve, 120)),
+      ]);
+      setImportDraft(text);
+      setImportFileInfo({ name: file.name, sizeBytes: file.size });
+      const lower = file.name.toLowerCase();
+      const trimmed = text.replace(/^\uFEFF/, '').trimStart();
+      if (
+        lower.endsWith('.m3u') ||
+        lower.endsWith('.m3u8') ||
+        /^#EXTM3U/i.test(trimmed) ||
+        /^#EXTINF:/i.test(trimmed)
+      ) {
+        setAddTab('m3u');
+      } else if (lower.endsWith('.csv') || lower.endsWith('.tsv') || lower.endsWith('.txt')) {
+        setAddTab('csv');
+      } else if (lower.endsWith('.json') || lower.endsWith('.geojson') || lower.endsWith('.ndjson')) {
+        setAddTab('json');
+      }
+    } finally {
+      setIsImportingBulk(false);
+      setImportBusyLabel('');
     }
   };
 
@@ -525,8 +578,8 @@ export const RadioView: React.FC<RadioViewProps> = ({
         <SwKey
           size="icon"
           aria-label="Add radio station"
-          title="Add radio station / Import JSON & CSV"
-          onClick={openAddForm}
+          title="Add radio station / Import M3U, JSON & CSV"
+          onClick={() => openAddForm('single')}
         >
           <KubaiIcons.Plus size={19} />
         </SwKey>
@@ -726,9 +779,21 @@ export const RadioView: React.FC<RadioViewProps> = ({
               className="w-full border border-[var(--hairline)] bg-[var(--well-bg)] py-1.5 pl-8 pr-3 text-xs text-[var(--ink)] placeholder-[var(--ink-muted)] focus:border-[var(--signal)] focus:outline-none"
             />
           </div>
-          {syncMessage && (
-            <span className="font-mono-tabular text-[11px] text-[var(--signal)]">{syncMessage}</span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <SwKey
+              size="sm"
+              data-testid="radio-quick-import-m3u-btn"
+              aria-label="Import M3U radio playlist file"
+              title="Import .m3u / .m3u8 radio stations"
+              onClick={() => openAddForm('m3u')}
+            >
+              <KubaiIcons.Import size={14} />
+              <span>Import M3U</span>
+            </SwKey>
+            {syncMessage && (
+              <span className="font-mono-tabular text-[11px] text-[var(--signal)]">{syncMessage}</span>
+            )}
+          </div>
         </div>
 
         {/* Hidden file picker for .aerison-pq radio backup import */}
@@ -811,6 +876,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
           <RadioGlobeCanvas
             stations={searchFilteredAll}
             activeStationId={activeStationId}
+            isPlaying={isPlaying}
             selectedStationId={selectedStationId}
             onSelectStation={(st) => setSelectedStationId(st.id)}
             onPlayStation={onPlayStation}
@@ -842,7 +908,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                   </div>
                   <div className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
                     {grp.stations.map((st) => {
-                      const isPlayingThis = st.id === activeStationId;
+                      const isPlayingThis = st.id === activeStationId && isPlaying;
                       const isSel = st.id === selectedStationId;
                       const isHam = st.category === 'ham';
                       return (
@@ -895,14 +961,25 @@ export const RadioView: React.FC<RadioViewProps> = ({
                           <SwKey
                             size="icon"
                             variant={isPlayingThis ? 'primary' : 'default'}
-                            aria-label={`Play radio station ${st.name}`}
+                            data-testid="radio-station-play-btn"
+                            aria-pressed={isPlayingThis}
+                            aria-label={
+                              isPlayingThis
+                                ? `Stop radio station ${st.name}`
+                                : `Play radio station ${st.name}`
+                            }
+                            title={isPlayingThis ? 'Stop station' : 'Play station'}
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedStationId(st.id);
                               onPlayStation(st);
                             }}
                           >
-                            <KubaiIcons.Play size={15} />
+                            {isPlayingThis ? (
+                              <KubaiIcons.Stop size={15} />
+                            ) : (
+                              <KubaiIcons.Play size={15} />
+                            )}
                           </SwKey>
                         </div>
                       );
@@ -927,7 +1004,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
             <SwFrame
               label={
                 formOpen === 'add'
-                  ? 'ADD RADIO STATION · SINGLE / RADIO-BROWSER API / JSON / CSV'
+                  ? 'ADD RADIO STATION · SINGLE / RADIO-BROWSER API / JSON / CSV / M3U'
                   : 'MODIFY RADIO STATION'
               }
               rightSlot={
@@ -952,11 +1029,13 @@ export const RadioView: React.FC<RadioViewProps> = ({
                         { id: 'api', label: 'Radio-Browser API' },
                         { id: 'json', label: 'Import JSON' },
                         { id: 'csv', label: 'Import CSV' },
+                        { id: 'm3u', label: 'Import M3U' },
                       ] as const
                     ).map((tab) => (
                       <SwKey
                         key={tab.id}
                         size="sm"
+                        data-testid={`radio-tab-import-${tab.id}`}
                         active={addTab === tab.id}
                         led
                         onClick={() => {
@@ -1216,7 +1295,9 @@ export const RadioView: React.FC<RadioViewProps> = ({
                     accept={
                       addTab === 'json'
                         ? '.json,.geojson,.ndjson,application/json'
-                        : '.csv,.tsv,.txt,text/csv,text/tab-separated-values'
+                        : addTab === 'm3u'
+                          ? '.m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain'
+                          : '.csv,.tsv,.txt,text/csv,text/tab-separated-values'
                     }
                     onChange={handleImportFileChange}
                     className="hidden"
@@ -1250,12 +1331,16 @@ export const RadioView: React.FC<RadioViewProps> = ({
                             ? `${importFileInfo.name} (${(importFileInfo.sizeBytes / 1024).toFixed(1)} KB)`
                             : addTab === 'json'
                               ? 'Import a .json, .geojson, or .ndjson station file'
-                              : 'Import a .csv or .tsv station file (comma, semicolon, or tab)'}
+                              : addTab === 'm3u'
+                                ? 'Import an .m3u or .m3u8 internet radio playlist file'
+                                : 'Import a .csv or .tsv station file (comma, semicolon, or tab)'}
                         </div>
                         <div className="truncate font-mono-tabular text-[10px] text-[var(--ink-muted)]">
                           {addTab === 'json'
                             ? 'Auto-analyzes arrays, nested wrappers, GeoJSON, Radio-Browser & object maps'
-                            : 'Auto-detects delimiter & maps common columns (name, url, country, bitrate, callsign...)'}
+                            : addTab === 'm3u'
+                              ? 'Parses #EXTM3U, #EXTINF (tvg-country, group-title, bitrate, callsign), #EXTGRP & URL lists'
+                              : 'Auto-detects delimiter & maps common columns (name, url, country, bitrate, callsign...)'}
                         </div>
                       </div>
                     </div>
@@ -1272,15 +1357,20 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       </SwKey>
                       <SwKey
                         size="sm"
+                        data-testid="radio-import-load-sample-btn"
                         onClick={() => {
                           setImportDraft(
                             addTab === 'json'
                               ? importCategory === 'ham'
                                 ? SAMPLE_HAM_JSON
                                 : SAMPLE_JSON
-                              : importCategory === 'ham'
-                                ? SAMPLE_HAM_CSV
-                                : SAMPLE_CSV
+                              : addTab === 'm3u'
+                                ? importCategory === 'ham'
+                                  ? SAMPLE_HAM_M3U
+                                  : SAMPLE_M3U
+                                : importCategory === 'ham'
+                                  ? SAMPLE_HAM_CSV
+                                  : SAMPLE_CSV
                           );
                           setImportFileInfo(null);
                           setImportError('');
@@ -1318,7 +1408,9 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       placeholder={
                         addTab === 'json'
                           ? 'Paste any custom JSON (array, nested object, GeoJSON, Radio-Browser, NDJSON) or choose a file above...'
-                          : 'Paste CSV/TSV with header row (comma, semicolon, or tab) or choose a file above...'
+                          : addTab === 'm3u'
+                            ? 'Paste #EXTM3U / #EXTINF playlist or one stream URL per line, or drop/choose an .m3u / .m3u8 file above...'
+                            : 'Paste CSV/TSV with header row (comma, semicolon, or tab) or choose a file above...'
                       }
                       className="w-full border border-[var(--hairline-strong)] bg-[var(--well-bg)] p-2.5 font-mono-tabular text-xs text-[var(--ink)] placeholder-[var(--ink-muted)] focus:border-[var(--signal)] focus:outline-none"
                     />
@@ -1413,20 +1505,40 @@ export const RadioView: React.FC<RadioViewProps> = ({
                     </p>
                   )}
 
-                  <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--hairline)] pt-3">
-                    <SwKey onClick={() => setFormOpen(null)}>Cancel</SwKey>
-                    <SwKey
-                      type="submit"
-                      variant="primary"
-                      data-testid="radio-import-submit-btn"
-                      disabled={parsedImport.uniqueCount === 0}
-                    >
-                      <KubaiIcons.Import size={15} />
-                      <span>
-                        Import {parsedImport.uniqueCount || ''} {importCategory === 'ham' ? 'HAM' : ''}{' '}
-                        Station{parsedImport.uniqueCount === 1 ? '' : 's'}
-                      </span>
-                    </SwKey>
+                  <div className="mt-1 flex items-center justify-between gap-2 border-t border-[var(--hairline)] pt-3">
+                    <div className="flex min-w-0 items-center gap-2">
+                      {isImportingBulk && (
+                        <div
+                          data-testid="radio-import-spinner"
+                          role="status"
+                          aria-live="polite"
+                          className="inline-flex items-center gap-2 font-mono-tabular text-xs text-[var(--signal)]"
+                        >
+                          <span className="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[var(--signal)] border-t-transparent" />
+                          <span className="truncate">
+                            {importBusyLabel || `Importing ${addTab.toUpperCase()}...`}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <SwKey disabled={isImportingBulk} onClick={() => setFormOpen(null)}>
+                        Cancel
+                      </SwKey>
+                      <SwKey
+                        type="submit"
+                        variant="primary"
+                        data-testid="radio-import-submit-btn"
+                        disabled={isImportingBulk || parsedImport.uniqueCount === 0}
+                      >
+                        <KubaiIcons.Import size={15} />
+                        <span>
+                          Import {parsedImport.uniqueCount || ''}{' '}
+                          {importCategory === 'ham' ? 'HAM' : ''} Station
+                          {parsedImport.uniqueCount === 1 ? '' : 's'}
+                        </span>
+                      </SwKey>
+                    </div>
                   </div>
                 </form>
               ) : (

@@ -107,6 +107,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
 }) => {
   const [playerSearch, setPlayerSearch] = useState('');
   const [sortBy, setSortBy] = useState<PlayerSortBy>('default');
+  const [selectionMode, setSelectionMode] = useState(false);
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
   const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [draggingTrackIds, setDraggingTrackIds] = useState<string[]>([]);
@@ -127,7 +128,16 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
       const filtered = prev.filter((id) => valid.has(id));
       return filtered.length === prev.length ? prev : filtered;
     });
+    if (queueTracks.length === 0) {
+      setSelectionMode(false);
+    }
   }, [queueTracks]);
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedTrackIds([]);
+    setLastSelectedIdx(null);
+  };
 
   const toggleTrackSelection = (trackId: string, idx: number, shiftKey: boolean) => {
     if (shiftKey && lastSelectedIdx !== null) {
@@ -146,8 +156,22 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
   const handleDeleteSelected = () => {
     if (selectedTrackIds.length === 0) return;
     onRemoveTracksFromPlayer(selectedTrackIds);
-    setSelectedTrackIds([]);
-    setLastSelectedIdx(null);
+    exitSelectionMode();
+  };
+
+  const handleTrashButtonClick = () => {
+    if (!selectionMode) {
+      if (visibleTracks.length === 0) return;
+      setSelectionMode(true);
+      setSelectedTrackIds([]);
+      setLastSelectedIdx(null);
+      return;
+    }
+    if (selectedTrackIds.length > 0) {
+      handleDeleteSelected();
+    } else {
+      exitSelectionMode();
+    }
   };
 
   const handleDropOnTrash = (e: React.DragEvent) => {
@@ -361,7 +385,11 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                     ? 'FILE COVER'
                     : currentTrack.coverSource === 'internet'
                       ? 'WEB COVER'
-                      : 'STUDIO ART'}
+                      : currentTrack.coverSource === 'cached'
+                        ? 'CACHED ART'
+                        : currentTrack.coverSource === 'neutral'
+                          ? 'NEUTRAL ART'
+                          : 'STUDIO ART'}
                 </span>
                 <button
                   type="button"
@@ -643,12 +671,16 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
         </div>
       </SwFrame>
 
-      {/* Queue & Track Browser with Search, Sort, Multi-Select Delete & Drag-to-Trash */}
+      {/* Queue & Track Browser with Click-to-Play by default, Selection via Trash / Select All & Drag-to-Trash */}
       <SwFrame
-        label="TRACK BROWSER & QUEUE · SEARCH · SORT · MULTI-SELECT · DRAG TO TRASH"
+        label={
+          selectionMode
+            ? 'TRACK BROWSER & QUEUE · SELECTION MODE · PLAYER ONLY'
+            : 'TRACK BROWSER & QUEUE · CLICK TO PLAY · DRAG TO TRASH'
+        }
         rightSlot={
           <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-            {selectedTrackIds.length > 0
+            {selectionMode
               ? `${selectedTrackIds.length} SELECTED · `
               : ''}
             {visibleTracks.length} / {queueTracks.length} TRACKS
@@ -656,7 +688,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
         }
         className="p-3"
       >
-        {/* Search, Sort, Multi-Select & Trash Drop Zone Controls */}
+        {/* Search, Sort, Select All & Trash Button / Drop Zone Controls */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="relative flex flex-1 min-w-[180px] max-w-sm items-center">
             <KubaiIcons.Search
@@ -675,40 +707,44 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Select All / Delete Selected Controls */}
+            {/* Select All / Selection Mode Controls */}
             {visibleTracks.length > 0 && (
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   data-testid="player-select-all-btn"
                   onClick={() => {
-                    if (selectedTrackIds.length >= visibleTracks.length) {
+                    if (selectionMode && selectedTrackIds.length >= visibleTracks.length) {
                       setSelectedTrackIds([]);
                     } else {
+                      setSelectionMode(true);
                       setSelectedTrackIds(visibleTracks.map((t) => t.id));
                     }
                   }}
                   className="border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-1 font-mono-tabular text-[11px] text-[var(--ink-muted)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink)] cursor-pointer"
                 >
-                  {selectedTrackIds.length >= visibleTracks.length ? 'Clear Sel' : 'Select All'}
+                  {selectionMode && selectedTrackIds.length >= visibleTracks.length
+                    ? 'Clear Sel'
+                    : 'Select All'}
                 </button>
-                {selectedTrackIds.length > 0 && (
-                  <SwKey
-                    size="sm"
-                    variant="danger"
-                    data-testid="player-delete-selected-btn"
-                    onClick={handleDeleteSelected}
+                {selectionMode && (
+                  <button
+                    type="button"
+                    data-testid="player-exit-selection-btn"
+                    onClick={exitSelectionMode}
+                    className="border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-1 font-mono-tabular text-[11px] text-[var(--ink-muted)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink)] cursor-pointer"
                   >
-                    <KubaiIcons.Trash size={13} />
-                    <span>Remove ({selectedTrackIds.length})</span>
-                  </SwKey>
+                    Done
+                  </button>
                 )}
               </div>
             )}
 
-            {/* Drag-and-Drop Trash Zone (strictly removes from player, drive files untouched) */}
-            <div
+            {/* Trash Button & Drag-and-Drop Zone (opens selection on click, or deletes selected/dropped tracks from player only) */}
+            <button
+              type="button"
               data-testid="player-trash-zone"
+              aria-pressed={selectionMode}
               onDragOver={(e) => {
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
@@ -716,25 +752,33 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
               }}
               onDragLeave={() => setIsTrashOver(false)}
               onDrop={handleDropOnTrash}
-              onClick={() => {
-                if (selectedTrackIds.length > 0) handleDeleteSelected();
-              }}
-              title="Drop track(s) here to remove from player only — audio files on any drive are never deleted"
-              className={`inline-flex items-center gap-1.5 border border-dashed px-2.5 py-1 font-mono-tabular text-[11px] transition-colors ${
+              onClick={handleTrashButtonClick}
+              title={
+                selectionMode
+                  ? selectedTrackIds.length > 0
+                    ? 'Remove selected track(s) from player only — audio files on any drive are never deleted'
+                    : 'Click to exit selection mode, or drop tracks here to remove from player only'
+                  : 'Open selection to remove tracks from player only, or drop track(s) here — drive files are never deleted'
+              }
+              className={`inline-flex items-center gap-1.5 border border-dashed px-2.5 py-1 font-mono-tabular text-[11px] transition-colors cursor-pointer ${
                 isTrashOver
                   ? 'border-[#E15554] bg-[#E15554]/20 text-[#F18B8B]'
-                  : selectedTrackIds.length > 0
-                    ? 'border-[#E15554]/60 bg-[#E15554]/10 text-[#F18B8B] cursor-pointer'
-                    : 'border-[var(--hairline-strong)] bg-[var(--well-bg)] text-[var(--ink-muted)]'
+                  : selectionMode
+                    ? 'border-[#E15554]/75 bg-[#E15554]/14 text-[#F18B8B]'
+                    : 'border-[var(--hairline-strong)] bg-[var(--well-bg)] text-[var(--ink-muted)] hover:border-[#E15554]/60 hover:text-[#F18B8B]'
               }`}
             >
               <KubaiIcons.Trash size={13} />
               <span>
                 {isTrashOver
                   ? `Drop ${Math.max(1, draggingTrackIds.length)} to remove`
-                  : 'Trash · Player only'}
+                  : selectionMode
+                    ? selectedTrackIds.length > 0
+                      ? `Trash (${selectedTrackIds.length})`
+                      : 'Select to Trash'
+                    : 'Trash · Player only'}
               </span>
-            </div>
+            </button>
 
             <div
               className="flex flex-wrap items-center gap-1 border border-[var(--hairline)] bg-[var(--well-bg)] p-1"
@@ -771,7 +815,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
             {visibleTracks.slice(0, 24).map((trk, idx) => {
               const isActive = currentTrack?.id === trk.id && !currentRadio;
-              const isSelected = selectedTrackIds.includes(trk.id);
+              const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
               const isLoved = lovedTrackIds.includes(trk.id);
               const bpmDelta = currentTrack ? trk.bpm - currentTrack.bpm : 0;
               return (
@@ -793,7 +837,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                     setDraggingTrackIds([]);
                     setIsTrashOver(false);
                   }}
-                  className={`flex items-center gap-2 border p-2 transition-colors ${
+                  className={`flex select-none items-center gap-2 border p-2 transition-colors ${
                     isSelected
                       ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
                       : isActive
@@ -801,21 +845,29 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                         : 'border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.6)] hover:border-[var(--hairline-strong)]'
                   }`}
                 >
-                  <input
-                    type="checkbox"
-                    data-testid="player-track-checkbox"
-                    checked={isSelected}
-                    onChange={() => {}}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleTrackSelection(trk.id, idx, e.shiftKey);
-                    }}
-                    aria-label={`Select ${trk.title} for removal`}
-                    className="h-3.5 w-3.5 shrink-0 accent-[var(--signal)] cursor-pointer"
-                  />
+                  {selectionMode && (
+                    <input
+                      type="checkbox"
+                      data-testid="player-track-checkbox"
+                      checked={isSelected}
+                      onChange={() => {}}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleTrackSelection(trk.id, idx, e.shiftKey);
+                      }}
+                      aria-label={`Select ${trk.title} for removal`}
+                      className="h-3.5 w-3.5 shrink-0 accent-[var(--signal)] cursor-pointer"
+                    />
+                  )}
                   <button
                     type="button"
-                    onClick={() => onPlayTrack(trk)}
+                    onClick={(e) => {
+                      if (selectionMode) {
+                        toggleTrackSelection(trk.id, idx, e.shiftKey);
+                      } else {
+                        onPlayTrack(trk);
+                      }
+                    }}
                     className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
                   >
                     <div className="h-10 w-10 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">

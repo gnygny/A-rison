@@ -53,6 +53,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   const [nameError, setNameError] = useState('');
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
   const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [draggingTrackIds, setDraggingTrackIds] = useState<string[]>([]);
@@ -97,7 +98,16 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
       const next = prev.filter((id) => valid.has(id));
       return next.length === prev.length ? prev : next;
     });
+    if (tracks.length === 0) {
+      setSelectionMode(false);
+    }
   }, [tracks]);
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedTrackIds([]);
+    setLastSelectedIdx(null);
+  };
 
   const totalDuration = useMemo(
     () => tracks.reduce((sum, t) => sum + t.duration, 0),
@@ -145,8 +155,27 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
     } else {
       onRemoveTracksFromPlaylist(activePlaylist.id, idsToRemove);
     }
-    setSelectedTrackIds((prev) => prev.filter((id) => !idsToRemove.includes(id)));
-    setLastSelectedIdx(null);
+    exitSelectionMode();
+  };
+
+  const handleActivateTrashMode = () => {
+    if (!selectionMode) {
+      if (tracks.length > 0) {
+        setSelectionMode(true);
+        setSelectedTrackIds([]);
+        setLastSelectedIdx(null);
+        return;
+      }
+      if (!isLovedActive && playlists.length > 1 && activePlaylist) {
+        onDeletePlaylist(activePlaylist.id);
+      }
+      return;
+    }
+    if (selectedTrackIds.length > 0) {
+      removeIdsFromActivePlaylist(selectedTrackIds);
+    } else {
+      exitSelectionMode();
+    }
   };
 
   const openCreateModal = () => {
@@ -185,14 +214,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   };
 
   const handleDeleteAction = () => {
-    if (!activePlaylist) return;
-    if (selectedTrackIds.length > 0) {
-      removeIdsFromActivePlaylist(selectedTrackIds);
-      return;
-    }
-    if (!isLovedActive && playlists.length > 1) {
-      onDeletePlaylist(activePlaylist.id);
-    }
+    handleActivateTrashMode();
   };
 
   const handleTrackDragStart = (e: React.DragEvent, trkId: string, idx: number) => {
@@ -311,7 +333,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
 
         <div className="my-1 h-px w-7 bg-[var(--hairline)]" />
 
-        {/* Trash button ALSO accepts drag-and-drop (player-only delete, never touches disk) */}
+        {/* Trash button ALSO accepts drag-and-drop (opens track selection on click; player/playlist-only delete, never touches disk) */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -325,16 +347,28 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
           <SwKey
             size="icon"
             variant="danger"
-            disabled={selectedTrackIds.length === 0 && (isLovedActive || playlists.length <= 1)}
+            active={selectionMode}
+            led={selectionMode}
+            data-testid="playlist-sidebar-trash-btn"
+            disabled={tracks.length === 0 && (isLovedActive || playlists.length <= 1)}
+            aria-pressed={selectionMode}
             aria-label={
-              selectedTrackIds.length > 0
-                ? `Remove ${selectedTrackIds.length} selected track(s) from playlist`
-                : 'Delete active playlist'
+              selectionMode
+                ? selectedTrackIds.length > 0
+                  ? `Remove ${selectedTrackIds.length} selected track(s) from playlist`
+                  : 'Exit playlist track selection'
+                : tracks.length > 0
+                  ? 'Open track selection to remove from playlist'
+                  : 'Delete empty playlist'
             }
             title={
-              selectedTrackIds.length > 0
-                ? `Remove ${selectedTrackIds.length} selected track(s) from playlist (drive files untouched)`
-                : 'Delete active playlist (or drop tracks here to remove from playlist)'
+              selectionMode
+                ? selectedTrackIds.length > 0
+                  ? `Remove ${selectedTrackIds.length} selected track(s) from playlist (drive files untouched)`
+                  : 'Click to exit selection mode'
+                : tracks.length > 0
+                  ? 'Select tracks to remove from playlist (or drop tracks here — drive files untouched)'
+                  : 'Delete empty playlist'
             }
             onClick={handleDeleteAction}
           >
@@ -360,8 +394,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                     data-testid={isLovedItem ? 'playlist-tab-loved' : undefined}
                     onClick={() => {
                       onSelectPlaylist(pl.id);
-                      setSelectedTrackIds([]);
-                      setLastSelectedIdx(null);
+                      exitSelectionMode();
                     }}
                   >
                     {isLovedItem && <KubaiIcons.HeartFilled size={13} className="text-[var(--signal)]" />}
@@ -467,16 +500,18 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
           )}
         </SwFrame>
 
-        {/* Tracklist Surface (List or Cover Grid) + Multi-Select & Drag-to-Trash Bar */}
+        {/* Tracklist Surface (List or Cover Grid) + Trash Selection & Drag-to-Trash Bar */}
         <SwFrame
           label={
-            isLovedActive
-              ? 'LOVED TRACKS · DECRYPTED FROM QUANTUM-RESISTANT VAULT'
-              : `${activePlaylist?.name ?? 'TRACKLIST'} · DRAG TO REORDER OR TRASH`
+            selectionMode
+              ? `${activePlaylist?.name ?? 'TRACKLIST'} · SELECTION MODE · PLAYLIST ONLY`
+              : isLovedActive
+                ? 'LOVED TRACKS · DECRYPTED FROM QUANTUM-RESISTANT VAULT'
+                : `${activePlaylist?.name ?? 'TRACKLIST'} · CLICK TO PLAY · DRAG TO REORDER`
           }
           rightSlot={
             <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-              {selectedTrackIds.length > 0
+              {selectionMode
                 ? `${selectedTrackIds.length} SELECTED`
                 : displayMode === 'covers'
                   ? 'COVER GALLERY'
@@ -485,47 +520,56 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
           }
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
-          {/* Multi-Select & Trash Drop Zone Toolbar */}
+          {/* Trash Activation & Drag-to-Trash Toolbar (Selection controls only appear when Trash is activated) */}
           {tracks.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.65)] px-3 py-2">
               <div className="flex flex-wrap items-center gap-2">
-                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    data-testid="playlist-select-all"
-                    checked={allSelected}
-                    onChange={handleToggleSelectAll}
-                    aria-label="Select all tracks in playlist"
-                    className="h-3.5 w-3.5 accent-[var(--signal)] cursor-pointer"
-                  />
-                  <span>{allSelected ? 'Deselect All' : 'Select All'}</span>
-                </label>
-
-                {selectedTrackIds.length > 0 && (
+                {selectionMode ? (
                   <>
-                    <SwKey
-                      size="sm"
-                      variant="danger"
-                      data-testid="playlist-delete-selected-btn"
-                      onClick={() => removeIdsFromActivePlaylist(selectedTrackIds)}
-                    >
-                      <KubaiIcons.Trash size={14} />
-                      <span>Remove ({selectedTrackIds.length})</span>
-                    </SwKey>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        data-testid="playlist-select-all"
+                        checked={allSelected}
+                        onChange={handleToggleSelectAll}
+                        aria-label="Select all tracks in playlist"
+                        className="h-3.5 w-3.5 accent-[var(--signal)] cursor-pointer"
+                      />
+                      <span>{allSelected ? 'Deselect All' : 'Select All'}</span>
+                    </label>
                     <button
                       type="button"
-                      onClick={() => setSelectedTrackIds([])}
-                      className="font-mono-tabular text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                      data-testid="playlist-exit-selection-btn"
+                      onClick={exitSelectionMode}
+                      className="border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-0.5 font-mono-tabular text-[11px] text-[var(--ink-muted)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink)] cursor-pointer"
                     >
-                      Clear
+                      Done
                     </button>
+                    {!isLovedActive && playlists.length > 1 && activePlaylist && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeletePlaylist(activePlaylist.id);
+                          exitSelectionMode();
+                        }}
+                        className="font-mono-tabular text-[11px] text-[#F18B8B]/80 hover:text-[#F18B8B] cursor-pointer"
+                      >
+                        Delete Playlist
+                      </button>
+                    )}
                   </>
+                ) : (
+                  <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                    Tap any track to play · Press Trash to select
+                  </span>
                 )}
               </div>
 
-              {/* Drag-and-Drop Trash Zone (strictly removes from playlist, NEVER deletes files on drive) */}
-              <div
+              {/* Trash Button & Drag-and-Drop Zone (activates selection on click; strictly removes from playlist only) */}
+              <button
+                type="button"
                 data-testid="playlist-trash-zone"
+                aria-pressed={selectionMode}
                 onDragOver={(e) => {
                   e.preventDefault();
                   e.dataTransfer.dropEffect = 'move';
@@ -533,27 +577,33 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                 }}
                 onDragLeave={() => setIsTrashOver(false)}
                 onDrop={handleTrashDrop}
-                onClick={() => {
-                  if (selectedTrackIds.length > 0) {
-                    removeIdsFromActivePlaylist(selectedTrackIds);
-                  }
-                }}
-                title="Drop track(s) here to remove from playlist only — files on your drive are never deleted"
-                className={`inline-flex items-center gap-2 border border-dashed px-3 py-1 font-mono-tabular text-[11px] transition-colors ${
+                onClick={handleActivateTrashMode}
+                title={
+                  selectionMode
+                    ? selectedTrackIds.length > 0
+                      ? 'Remove selected track(s) from playlist only — files on your drive are never deleted'
+                      : 'Click to exit selection mode, or drop tracks here'
+                    : 'Press to select tracks for removal, or drop track(s) here — files on your drive are never deleted'
+                }
+                className={`inline-flex items-center gap-2 border border-dashed px-3 py-1 font-mono-tabular text-[11px] transition-colors cursor-pointer ${
                   isTrashOver
                     ? 'border-[#E15554] bg-[#E15554]/20 text-[#F18B8B]'
-                    : selectedTrackIds.length > 0
-                      ? 'border-[#E15554]/60 bg-[#E15554]/10 text-[#F18B8B] cursor-pointer'
-                      : 'border-[var(--hairline-strong)] bg-[var(--well-bg)] text-[var(--ink-muted)]'
+                    : selectionMode
+                      ? 'border-[#E15554]/75 bg-[#E15554]/14 text-[#F18B8B]'
+                      : 'border-[var(--hairline-strong)] bg-[var(--well-bg)] text-[var(--ink-muted)] hover:border-[#E15554]/60 hover:text-[#F18B8B]'
                 }`}
               >
                 <KubaiIcons.Trash size={14} />
                 <span>
                   {isTrashOver
                     ? `Drop ${Math.max(1, draggingTrackIds.length)} track(s) to remove`
-                    : 'Drop to Trash · Playlist only (Drive untouched)'}
+                    : selectionMode
+                      ? selectedTrackIds.length > 0
+                        ? `Trash (${selectedTrackIds.length})`
+                        : 'Select to Trash'
+                      : 'Trash · Playlist only'}
                 </span>
-              </div>
+              </button>
             </div>
           )}
 
@@ -579,7 +629,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
                 {tracks.map((trk, idx) => {
                   const isCurrent = trk.id === currentTrackId;
-                  const isSelected = selectedTrackIds.includes(trk.id);
+                  const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
                   const quality = formatAudioQuality(trk);
                   return (
                     <div
@@ -604,8 +654,14 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                         setDraggingTrackIds([]);
                         setIsTrashOver(false);
                       }}
-                      onClick={(e) => toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey)}
-                      className={`group relative flex flex-col border transition-colors ${
+                      onClick={(e) => {
+                        if (selectionMode) {
+                          toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                        } else {
+                          onPlayTrack(trk);
+                        }
+                      }}
+                      className={`group relative flex select-none flex-col border transition-colors cursor-pointer ${
                         dragOverIndex === idx
                           ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
                           : isSelected || isCurrent
@@ -626,18 +682,20 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                             <KubaiIcons.Deck size={36} />
                           </div>
                         )}
-                        <input
-                          type="checkbox"
-                          data-testid="playlist-track-checkbox"
-                          checked={isSelected}
-                          onChange={() => {}}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
-                          }}
-                          aria-label={`Select ${trk.title}`}
-                          className="absolute left-2 top-2 h-4 w-4 accent-[var(--signal)] cursor-pointer"
-                        />
+                        {selectionMode && (
+                          <input
+                            type="checkbox"
+                            data-testid="playlist-track-checkbox"
+                            checked={isSelected}
+                            onChange={() => {}}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                            }}
+                            aria-label={`Select ${trk.title}`}
+                            className="absolute left-2 top-2 h-4 w-4 accent-[var(--signal)] cursor-pointer"
+                          />
+                        )}
                         <button
                           type="button"
                           aria-label={`Play ${trk.title}`}
@@ -715,7 +773,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                   <tbody>
                     {tracks.map((trk, idx) => {
                       const isCurrent = trk.id === currentTrackId;
-                      const isSelected = selectedTrackIds.includes(trk.id);
+                      const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
                       const quality = formatAudioQuality(trk);
                       return (
                         <tr
@@ -741,8 +799,14 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                             setDraggingTrackIds([]);
                             setIsTrashOver(false);
                           }}
-                          onClick={(e) => toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey)}
-                          className={`border-b border-[var(--hairline)] transition-colors ${
+                          onClick={(e) => {
+                            if (selectionMode) {
+                              toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                            } else {
+                              onPlayTrack(trk);
+                            }
+                          }}
+                          className={`select-none border-b border-[var(--hairline)] transition-colors cursor-pointer ${
                             dragOverIndex === idx
                               ? 'bg-[rgba(var(--signal-rgb),0.16)] border-t-2 border-t-[var(--signal)]'
                               : isSelected
@@ -752,18 +816,20 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                         >
                           <td className="py-2 pl-2 text-center font-mono-tabular text-xs text-[var(--ink-muted)] cursor-grab">
                             <div className="inline-flex items-center gap-1.5">
-                              <input
-                                type="checkbox"
-                                data-testid="playlist-track-checkbox"
-                                checked={isSelected}
-                                onChange={() => {}}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
-                                }}
-                                aria-label={`Select ${trk.title}`}
-                                className="h-3.5 w-3.5 accent-[var(--signal)] cursor-pointer"
-                              />
+                              {selectionMode && (
+                                <input
+                                  type="checkbox"
+                                  data-testid="playlist-track-checkbox"
+                                  checked={isSelected}
+                                  onChange={() => {}}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                                  }}
+                                  aria-label={`Select ${trk.title}`}
+                                  className="h-3.5 w-3.5 accent-[var(--signal)] cursor-pointer"
+                                />
+                              )}
                               <span className={isCurrent ? 'text-[var(--signal)] font-semibold' : ''}>
                                 {String(idx + 1).padStart(2, '0')}
                               </span>
@@ -774,7 +840,11 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onPlayTrack(trk);
+                                if (selectionMode) {
+                                  toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                                } else {
+                                  onPlayTrack(trk);
+                                }
                               }}
                               className="flex items-center gap-2.5 text-left cursor-pointer"
                             >

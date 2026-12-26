@@ -47,7 +47,13 @@ import {
   reorderList,
   sanitizeUniqueStations,
 } from './utils/audioLogic';
-import { fetchCoverArtOnline, resolveTrackCover } from './utils/coverArt';
+import {
+  buildCoverCacheKey,
+  fetchCoverArtOnline,
+  NEUTRAL_COVER_DATA_URI,
+  resolveTrackMetadataAndCover,
+  setCachedCover,
+} from './utils/coverArt';
 import {
   buildLightweightTrackRef,
   deleteFileHandleRef,
@@ -229,6 +235,31 @@ export default function App() {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [isFetchingCover, setIsFetchingCover] = useState(false);
   const [isImportingFiles, setIsImportingFiles] = useState(false);
+
+  // Android / mobile swipe-from-left primary menu state (hides primary nav until left-edge touch swipe)
+  const [isMobileNavMode, setIsMobileNavMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const isAndroidUa = /Android/i.test(navigator.userAgent);
+    return window.innerWidth < 768 || (isAndroidUa && window.innerWidth < 1024);
+  });
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const touchSwipeRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    mode: 'open' | 'close' | null;
+  }>({ active: false, startX: 0, startY: 0, mode: null });
+
+  useEffect(() => {
+    const updateMobileMode = () => {
+      const isAndroidUa = /Android/i.test(navigator.userAgent);
+      const mobile = window.innerWidth < 768 || (isAndroidUa && window.innerWidth < 1024);
+      setIsMobileNavMode(mobile);
+      if (!mobile) setMobileNavOpen(false);
+    };
+    window.addEventListener('resize', updateMobileMode);
+    return () => window.removeEventListener('resize', updateMobileMode);
+  }, []);
 
   // Playback state
   const [currentTrackId, setCurrentTrackId] = useState<string | null>(INITIAL_TRACKS[0].id);
@@ -779,6 +810,12 @@ export default function App() {
   };
 
   const handlePlayRadio = async (station: RadioStation) => {
+    if (activeRadioId === station.id && isPlaying) {
+      engineRef.current?.stop();
+      setIsPlaying(false);
+      setStatusNote(`Stopped ${station.name}`);
+      return;
+    }
     setActiveRadioId(station.id);
     setIsPlaying(true);
     setStatusNote(`Tuning ${station.name} (${station.protocol} · ${station.bitrate} kbps)...`);
@@ -789,16 +826,26 @@ export default function App() {
   const handleFetchCoverOnline = useCallback(async (track: Track) => {
     setIsFetchingCover(true);
     setStatusNote(`Searching online cover art for "${track.title}"...`);
-    const foundUrl = await fetchCoverArtOnline(track.title, track.artist);
+    const foundUrl = await fetchCoverArtOnline(track.title, track.artist, track.album);
     setIsFetchingCover(false);
     if (foundUrl) {
+      const cacheKey = buildCoverCacheKey(track.title, track.artist, track.album);
+      if (cacheKey) setCachedCover(cacheKey, foundUrl, 'internet');
       setTracksById((prev) => ({
         ...prev,
         [track.id]: { ...prev[track.id], coverUrl: foundUrl, coverSource: 'internet' },
       }));
-      setStatusNote(`Updated cover art from internet for "${track.title}"`);
+      setStatusNote(`Updated & cached cover art from internet for "${track.title}"`);
     } else {
-      setStatusNote(`No online artwork found for "${track.title}"`);
+      setTracksById((prev) => {
+        const existing = prev[track.id];
+        if (!existing || (existing.coverUrl && existing.coverSource !== 'neutral')) return prev;
+        return {
+          ...prev,
+          [track.id]: { ...existing, coverUrl: NEUTRAL_COVER_DATA_URI, coverSource: 'neutral' },
+        };
+      });
+      setStatusNote(`No online artwork found for "${track.title}" — using neutral cover`);
     }
   }, []);
 
@@ -913,11 +960,13 @@ export default function App() {
           });
           if (!baseRef) continue;
 
-          // Grab embedded header cover for first few files without buffering full music libraries
-          const cover =
-            valid.length <= 6
-              ? await resolveTrackCover(file, baseRef.title, folderLabel)
-              : { url: undefined, source: undefined };
+          // Extract embedded cover, analyze ID3/FLAC/OGG/WAV metadata, check/save cache,
+          // search internet if absent, or fall back to neutral cover picture
+          const resolvedMedia = await resolveTrackMetadataAndCover(
+            file,
+            baseRef.title,
+            folderLabel
+          );
 
           const duration = quickAnalysis?.duration ?? baseRef.duration;
           const computedKbps =
@@ -927,12 +976,16 @@ export default function App() {
 
           newTracks.push({
             ...baseRef,
+            title: resolvedMedia.metadata.title || baseRef.title,
+            artist: resolvedMedia.metadata.artist || baseRef.artist,
+            album: resolvedMedia.metadata.album || baseRef.album,
+            style: resolvedMedia.metadata.style || baseRef.style,
             duration,
-            bpm: quickAnalysis?.bpm ?? baseRef.bpm,
+            bpm: resolvedMedia.metadata.bpm ?? quickAnalysis?.bpm ?? baseRef.bpm,
             bitrateKbps: computedKbps,
             loudnessLufs: quickAnalysis?.loudnessLufs ?? baseRef.loudnessLufs,
-            coverUrl: cover.url,
-            coverSource: cover.source,
+            coverUrl: resolvedMedia.coverUrl,
+            coverSource: resolvedMedia.coverSource,
           });
         }
 
@@ -949,10 +1002,12 @@ export default function App() {
 
         const coverHint =
           newTracks[0].coverSource === 'embedded'
-            ? ' · embedded cover extracted'
-            : newTracks[0].coverSource === 'internet'
-              ? ' · cover fetched online'
-              : '';
+            ? ' · file cover cached'
+            : newTracks[0].coverSource === 'cached'
+              ? ' · cached cover applied'
+              : newTracks[0].coverSource === 'internet'
+                ? ' · internet cover cached'
+                : ' · neutral cover';
         setStatusNote(
           `Indexed ${newTracks.length} audio file(s) (${newTracks[0].format} · ${newTracks[0].bitrateKbps} kbps${coverHint})`
         );
@@ -1255,16 +1310,67 @@ export default function App() {
   }, [isNativeDesktop, postNativeIpc, windowSize]);
 
   // 4 Borderless Resizable Window Chassis Classes + Floating Window elevation
-  const chassisClass = isNativeDesktop
-    ? 'h-screen w-screen max-w-none max-h-none'
-    : {
-        fullscreen: appearance.floatingWindow
-          ? 'h-[calc(100vh-32px)] w-[calc(100vw-32px)] shadow-[0_32px_96px_rgba(0,0,0,0.65)]'
-          : 'h-screen w-screen max-w-none max-h-none',
-        studio: 'h-[min(86vh,780px)] w-[min(94vw,1220px)] shadow-[0_32px_90px_rgba(0,0,0,0.65)]',
-        compact: 'h-[min(84vh,590px)] w-[min(94vw,760px)] shadow-[0_28px_72px_rgba(0,0,0,0.65)]',
-        widget: 'h-[178px] w-[min(94vw,430px)] shadow-[0_24px_64px_rgba(0,0,0,0.68)]',
-      }[windowSize];
+  const chassisClass =
+    isNativeDesktop || isMobileNavMode
+      ? 'h-[100dvh] w-screen max-w-none max-h-none'
+      : {
+          fullscreen: appearance.floatingWindow
+            ? 'h-[calc(100dvh-32px)] w-[calc(100vw-32px)] shadow-[0_32px_96px_rgba(0,0,0,0.65)]'
+            : 'h-[100dvh] w-screen max-w-none max-h-none',
+          studio: 'h-[min(86vh,780px)] w-[min(94vw,1220px)] shadow-[0_32px_90px_rgba(0,0,0,0.65)]',
+          compact: 'h-[min(84vh,590px)] w-[min(94vw,760px)] shadow-[0_28px_72px_rgba(0,0,0,0.65)]',
+          widget: 'h-[178px] w-[min(94vw,430px)] shadow-[0_24px_64px_rgba(0,0,0,0.68)]',
+        }[windowSize];
+
+  const handleWorkspaceTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!isMobileNavMode || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    if (!mobileNavOpen) {
+      const target = e.target as HTMLElement | null;
+      const isInteractiveCanvas = Boolean(target?.closest('canvas'));
+      // Allow swiping right from the left edge (or across the second left bar on double-menu screens)
+      const edgeZonePx = isInteractiveCanvas ? 28 : 72;
+      if (touch.clientX <= edgeZonePx) {
+        touchSwipeRef.current = {
+          active: true,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          mode: 'open',
+        };
+      }
+    } else {
+      touchSwipeRef.current = {
+        active: true,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        mode: 'close',
+      };
+    }
+  };
+
+  const handleWorkspaceTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const state = touchSwipeRef.current;
+    if (!isMobileNavMode || !state.active || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - state.startX;
+    const dy = touch.clientY - state.startY;
+    // Cancel swipe detection if user is scrolling vertically
+    if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
+      state.active = false;
+      return;
+    }
+    if (state.mode === 'open' && dx >= 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      setMobileNavOpen(true);
+      state.active = false;
+    } else if (state.mode === 'close' && dx <= -40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      setMobileNavOpen(false);
+      state.active = false;
+    }
+  };
+
+  const handleWorkspaceTouchEnd = () => {
+    touchSwipeRef.current.active = false;
+  };
 
   const activeScreenIndex = Math.max(0, SCREENS.findIndex((s) => s.id === activeScreen));
 
@@ -1274,6 +1380,7 @@ export default function App() {
       data-theme-id={appearance.themeId}
       data-transparent={appearance.transparentPlayer ? 'true' : 'false'}
       data-floating={appearance.floatingWindow ? 'true' : 'false'}
+      data-mobile-nav={isMobileNavMode ? (mobileNavOpen ? 'open' : 'hidden') : 'desktop'}
       onDragOver={(e) => {
         e.preventDefault();
         if (e.dataTransfer.types.includes('Files')) setIsDraggingFiles(true);
@@ -1282,7 +1389,7 @@ export default function App() {
         if (e.currentTarget === e.target) setIsDraggingFiles(false);
       }}
       onDrop={handleGlobalDrop}
-      className="relative flex h-screen w-screen items-center justify-center overflow-hidden bg-[var(--well-bg)]"
+      className="relative flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-[var(--well-bg)]"
     >
       {/* Optional Full-Bleed Background Image or Video Layer */}
       {appearance.backgroundType === 'image' && appearance.backgroundUrl && (
@@ -1525,72 +1632,118 @@ export default function App() {
                 isNativeDesktop ? 'select-none' : ''
               }`}
             >
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <span className="font-display text-base font-bold tracking-[0.08em] text-[var(--ink)] whitespace-nowrap shrink-0">
                   Aérison
                 </span>
-                <span className="hidden sm:inline font-mono-tabular text-[11px] text-[var(--ink-muted)] truncate">
+                <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)] truncate">
                   {SCREENS[activeScreenIndex]?.label}
                 </span>
               </div>
 
-              {/* 4 Window Size Switcher (Full Screen -> Studio -> Compact -> Widget) */}
-              <div className="flex items-center gap-1" role="group" aria-label="Player window size">
-                {(
-                  [
-                    { id: 'fullscreen', label: 'Full Screen', Icon: KubaiIcons.SizeFull },
-                    { id: 'studio', label: 'Studio Deck', Icon: KubaiIcons.SizeStudio },
-                    { id: 'compact', label: 'Compact Rack', Icon: KubaiIcons.SizeCompact },
-                    { id: 'widget', label: 'Micro Widget', Icon: KubaiIcons.SizeWidget },
-                  ] as const
-                ).map(({ id, label, Icon }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-label={`Resize window to ${label}`}
-                    title={label}
-                    onClick={() => setWindowSize(id)}
-                    className={`inline-flex h-8 w-8 items-center justify-center border transition-colors cursor-pointer ${
-                      windowSize === id
-                        ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
-                        : 'border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)]'
-                    }`}
-                  >
-                    <Icon size={16} />
-                  </button>
-                ))}
-                {isNativeDesktop && (
-                  <>
-                    <div className="mx-1 h-4 w-px bg-[var(--hairline)]" />
+              {/* Android/Mobile swipe-menu indicator vs Desktop 4-Window-Size Switcher */}
+              {isMobileNavMode ? (
+                <button
+                  type="button"
+                  data-testid="mobile-swipe-hint-btn"
+                  aria-label={mobileNavOpen ? 'Close navigation menu' : 'Swipe from left or tap to open menu'}
+                  onClick={() => setMobileNavOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-1 font-mono-tabular text-[10px] text-[var(--ink-muted)] active:border-[var(--signal)] active:text-[var(--signal)] cursor-pointer"
+                >
+                  <span>{mobileNavOpen ? '← Hide Menu' : 'Swipe → Menu'}</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-1" role="group" aria-label="Player window size">
+                  {(
+                    [
+                      { id: 'fullscreen', label: 'Full Screen', Icon: KubaiIcons.SizeFull },
+                      { id: 'studio', label: 'Studio Deck', Icon: KubaiIcons.SizeStudio },
+                      { id: 'compact', label: 'Compact Rack', Icon: KubaiIcons.SizeCompact },
+                      { id: 'widget', label: 'Micro Widget', Icon: KubaiIcons.SizeWidget },
+                    ] as const
+                  ).map(({ id, label, Icon }) => (
                     <button
+                      key={id}
                       type="button"
-                      aria-label="Minimize window"
-                      title="Minimize"
-                      onClick={() => postNativeIpc('window:minimize')}
-                      className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] cursor-pointer"
+                      aria-label={`Resize window to ${label}`}
+                      title={label}
+                      onClick={() => setWindowSize(id)}
+                      className={`inline-flex h-8 w-8 items-center justify-center border transition-colors cursor-pointer ${
+                        windowSize === id
+                          ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
+                          : 'border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)]'
+                      }`}
                     >
-                      <KubaiIcons.Minus size={15} />
+                      <Icon size={16} />
                     </button>
-                    <button
-                      type="button"
-                      aria-label="Close application"
-                      title="Close"
-                      onClick={() => postNativeIpc('window:close')}
-                      className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[#E15554] hover:text-[#F18B8B] cursor-pointer"
-                    >
-                      <KubaiIcons.Close size={15} />
-                    </button>
-                  </>
-                )}
-              </div>
+                  ))}
+                  {isNativeDesktop && (
+                    <>
+                      <div className="mx-1 h-4 w-px bg-[var(--hairline)]" />
+                      <button
+                        type="button"
+                        aria-label="Minimize window"
+                        title="Minimize"
+                        onClick={() => postNativeIpc('window:minimize')}
+                        className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        <KubaiIcons.Minus size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Close application"
+                        title="Close"
+                        onClick={() => postNativeIpc('window:close')}
+                        className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[#E15554] hover:text-[#F18B8B] cursor-pointer"
+                      >
+                        <KubaiIcons.Close size={15} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </header>
 
-            {/* Primary Workspace: Left Vertical Icons Menu + Sliding Single-Screen Stage */}
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-              {/* Vertical Icons Navigation Rail */}
+            {/* Primary Workspace: Left Vertical Icons Menu (Swipe-Drawer on Android/Mobile) + Sliding Single-Screen Stage */}
+            <div
+              data-testid="workspace-container"
+              onTouchStart={handleWorkspaceTouchStart}
+              onTouchMove={handleWorkspaceTouchMove}
+              onTouchEnd={handleWorkspaceTouchEnd}
+              onTouchCancel={handleWorkspaceTouchEnd}
+              className="relative flex min-h-0 flex-1 overflow-hidden"
+            >
+              {/* Subtle left-edge swipe indicator on Android/mobile when primary menu is hidden */}
+              {isMobileNavMode && !mobileNavOpen && (
+                <div
+                  data-testid="mobile-left-swipe-edge"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-0 z-30 h-16 w-1 -translate-y-1/2 rounded-r bg-[var(--signal)]/55"
+                />
+              )}
+
+              {/* Backdrop when Android/mobile swipe drawer is open */}
+              {isMobileNavMode && mobileNavOpen && (
+                <div
+                  data-testid="mobile-nav-backdrop"
+                  aria-hidden="true"
+                  onClick={() => setMobileNavOpen(false)}
+                  className="absolute inset-0 z-30 bg-black/55 transition-opacity"
+                />
+              )}
+
+              {/* Vertical Icons Navigation Rail (Hidden off-canvas on Android/Mobile until left-swipe; double-menu screens show only their second bar) */}
               <nav
+                data-testid="primary-nav-rail"
                 aria-label="Primary features"
-                className="flex w-[56px] sm:w-[62px] shrink-0 flex-col items-center justify-between border-r border-[var(--hairline)] bg-[rgba(var(--panel-rgb),var(--panel-alpha))] py-3"
+                aria-hidden={isMobileNavMode && !mobileNavOpen}
+                className={
+                  isMobileNavMode
+                    ? `absolute inset-y-0 left-0 z-40 flex w-[64px] shrink-0 flex-col items-center justify-between border-r border-[var(--hairline-strong)] bg-[var(--panel-bg)] py-3 shadow-[14px_0_36px_rgba(0,0,0,0.7)] transition-transform duration-200 ease-out ${
+                        mobileNavOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
+                      }`
+                    : 'flex w-[56px] sm:w-[62px] shrink-0 flex-col items-center justify-between border-r border-[var(--hairline)] bg-[rgba(var(--panel-rgb),var(--panel-alpha))] py-3'
+                }
               >
                 <div className="flex flex-col items-center gap-2">
                   {SCREENS.map(({ id, label, icon: Icon }) => {
@@ -1599,10 +1752,14 @@ export default function App() {
                       <button
                         key={id}
                         type="button"
+                        tabIndex={isMobileNavMode && !mobileNavOpen ? -1 : 0}
                         aria-label={label}
                         aria-current={isActive ? 'page' : undefined}
                         title={label}
-                        onClick={() => setActiveScreen(id)}
+                        onClick={() => {
+                          setActiveScreen(id);
+                          if (isMobileNavMode) setMobileNavOpen(false);
+                        }}
                         className={`relative flex h-11 w-11 items-center justify-center border transition-all duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--signal)] ${
                           isActive
                             ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
@@ -1618,9 +1775,13 @@ export default function App() {
                 {/* Native Rust GPUI Build Info Button */}
                 <button
                   type="button"
+                  tabIndex={isMobileNavMode && !mobileNavOpen ? -1 : 0}
                   aria-label="Native Rust GPUI build targets"
                   title="Native Rust GPUI & GitHub Actions Build"
-                  onClick={() => setRustModalOpen(true)}
+                  onClick={() => {
+                    setRustModalOpen(true);
+                    if (isMobileNavMode) setMobileNavOpen(false);
+                  }}
                   className="flex h-11 w-11 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] transition-colors cursor-pointer"
                 >
                   <KubaiIcons.PackageRust size={19} />
@@ -1819,6 +1980,7 @@ export default function App() {
                     <RadioView
                       stations={stations}
                       activeStationId={activeRadioId}
+                      isPlaying={isPlaying}
                       onPlayStation={handlePlayRadio}
                       onAddStation={(st) => {
                         if (isDuplicateStation(st, stations)) return false;

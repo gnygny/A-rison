@@ -17,6 +17,7 @@ import {
   normalizeStreamUrl,
   parseStationsCsv,
   parseStationsJson,
+  parseStationsM3u,
   projectLatLngToFlatMap,
   projectLatLngToGlobe,
   removeTracksFromPlayerState,
@@ -25,7 +26,17 @@ import {
   sortAndFilterTracks,
   validateStationInput,
 } from './audioLogic';
-import { extractFlacCover, extractId3v2Cover } from './coverArt';
+import {
+  analyzeAudioMetadata,
+  buildCoverCacheKey,
+  clearCoverCache,
+  extractFlacCover,
+  extractId3v2Cover,
+  getCachedCover,
+  NEUTRAL_COVER_DATA_URI,
+  resolveTrackMetadataAndCover,
+  setCachedCover,
+} from './coverArt';
 import { decryptLovedTracksVault, encryptLovedTracksVault } from './pqCrypto';
 import {
   balanceStationsByCountry,
@@ -650,6 +661,257 @@ test('ALL_INITIAL_STATIONS bundles 80+ pre-loaded unique Broadcast and HAM stati
   assert.ok(ALL_INITIAL_STATIONS.filter((s) => s.category === 'ham').length >= 15);
   assert.ok(ALL_INITIAL_STATIONS.filter((s) => s.category !== 'ham').length >= 60);
 });
+
+test('parseStationsM3u parses Extended #EXTM3U, #EXTINF attributes, #EXTGRP, HAM repeaters, and skips non-HTTP lines', () => {
+  const m3u = [
+    '#EXTM3U',
+    '#EXTINF:-1 tvg-id="tsf-1" tvg-country="FR" tvg-language="French" group-title="Jazz, Swing" bitrate="192" codec="AAC",TSF Jazz, Paris',
+    '#EXTVLCOPT:network-caching=1000',
+    'https://tsfjazz.example.fr/live-hifi.aac',
+    '#EXTINF:-1,Nordic Ambient Radio (320k OGG)',
+    '#EXTGRP:Ambient',
+    'https://nordic.example.no/ambient.ogg',
+    '#EXTINF:-1 callsign="HB9GL" freq="145.775 MHz" mode="FM" tvg-country="CH" city="Glarus" group-title="2m VHF Repeater",HB9GL Alpine Relay',
+    'https://sdr.hb9gl.example.ch/2m.mp3',
+    '#EXTINF:240,Local Music File Should Be Skipped',
+    '/home/user/Music/local-song.flac',
+  ].join('\n');
+
+  const res = parseStationsM3u(m3u, 'broadcast');
+  assert.equal(res.error, undefined);
+  assert.equal(res.stations.length, 3);
+  assert.equal(res.analysis?.detectedStructure, 'Extended M3U (#EXTM3U)');
+  assert.equal(res.analysis?.totalRecords, 4);
+  assert.equal(res.analysis?.skippedInvalidCount, 1);
+  assert.equal(res.analysis?.broadcastCount, 2);
+  assert.equal(res.analysis?.hamCount, 1);
+
+  assert.equal(res.stations[0].name, 'TSF Jazz, Paris');
+  assert.equal(res.stations[0].country, 'FR');
+  assert.equal(res.stations[0].codec, 'AAC');
+  assert.equal(res.stations[0].bitrate, 192);
+  assert.equal(res.stations[0].genre, 'Jazz / Swing');
+
+  assert.equal(res.stations[1].genre, 'Ambient');
+  assert.equal(res.stations[1].bitrate, 320);
+  assert.equal(res.stations[1].codec, 'OGG');
+
+  assert.equal(res.stations[2].category, 'ham');
+  assert.equal(res.stations[2].callsign, 'HB9GL');
+  assert.equal(res.stations[2].frequencyMhz, '145.775 MHz');
+  assert.equal(res.stations[2].city, 'Glarus');
+});
+
+test('parseStationsM3u handles plain URL M3U lists, deduplication, and local-only M3U errors', () => {
+  const plainM3u = [
+    'https://ice1.somafm.com/groovesalad-128-mp3',
+    'https://custom.example.org/jazz-256.flac',
+  ].join('\n');
+
+  const res = parseStationsM3u(plainM3u, 'broadcast');
+  assert.equal(res.stations.length, 2);
+  assert.equal(res.analysis?.detectedStructure, 'Plain M3U URL List');
+  assert.equal(res.stations[1].codec, 'FLAC');
+
+  const dedup = deduplicateStations(res.stations, INITIAL_RADIO_STATIONS);
+  assert.equal(dedup.added.length, 1);
+  assert.equal(dedup.skippedCount, 1);
+  assert.equal(dedup.added[0].streamURL, 'https://custom.example.org/jazz-256.flac');
+
+  const localOnly = parseStationsM3u('#EXTM3U\n#EXTINF:180,Track 1\nC:\\Music\\track1.mp3');
+  assert.equal(localOnly.stations.length, 0);
+  assert.match(localOnly.error ?? '', /No valid http\/https/i);
+});
+
+test('analyzeAudioMetadata parses ID3v2 tags, FLAC Vorbis comments, and filename fallback', () => {
+  const encodeId3Frame = (id: string, text: string): number[] => {
+    const payload = [0x03, ...Array.from(new TextEncoder().encode(text))];
+    const len = payload.length;
+    return [
+      ...Array.from(id).map((c) => c.charCodeAt(0)),
+      (len >> 24) & 0xff,
+      (len >> 16) & 0xff,
+      (len >> 8) & 0xff,
+      len & 0xff,
+      0x00,
+      0x00,
+      ...payload,
+    ];
+  };
+
+  const frames = [
+    ...encodeId3Frame('TIT2', 'Midnight Sun'),
+    ...encodeId3Frame('TPE1', 'Kora Ensemble'),
+    ...encodeId3Frame('TALB', 'Polar Echoes'),
+    ...encodeId3Frame('TCON', '(17)Ambient'),
+    ...encodeId3Frame('TBPM', '118'),
+  ];
+  const tagSize = frames.length;
+  const id3Bytes = new Uint8Array([
+    0x49, 0x44, 0x33, 0x03, 0x00, 0x00,
+    (tagSize >> 21) & 0x7f,
+    (tagSize >> 14) & 0x7f,
+    (tagSize >> 7) & 0x7f,
+    tagSize & 0x7f,
+    ...frames,
+  ]);
+
+  const id3Meta = analyzeAudioMetadata(id3Bytes, 'fallback.mp3');
+  assert.equal(id3Meta.title, 'Midnight Sun');
+  assert.equal(id3Meta.artist, 'Kora Ensemble');
+  assert.equal(id3Meta.album, 'Polar Echoes');
+  assert.equal(id3Meta.style, 'Ambient');
+  assert.equal(id3Meta.bpm, 118);
+
+  // Build synthetic FLAC Vorbis comment block (block type 4)
+  const le32 = (n: number) => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >> 24) & 0xff];
+  const comments = ['TITLE=Fjord Mist', 'ARTIST=Sora Duo', 'ALBUM=Northward', 'GENRE=Jazz', 'BPM=96'];
+  const vcBody: number[] = [...le32(4), ...Array.from('test').map((c) => c.charCodeAt(0)), ...le32(comments.length)];
+  for (const c of comments) {
+    const encoded = Array.from(new TextEncoder().encode(c));
+    vcBody.push(...le32(encoded.length), ...encoded);
+  }
+  const flacBytes = new Uint8Array([
+    0x66, 0x4c, 0x61, 0x43,
+    0x80 | 4,
+    (vcBody.length >> 16) & 0xff,
+    (vcBody.length >> 8) & 0xff,
+    vcBody.length & 0xff,
+    ...vcBody,
+  ]);
+  const flacMeta = analyzeAudioMetadata(flacBytes, 'ignored.flac');
+  assert.equal(flacMeta.title, 'Fjord Mist');
+  assert.equal(flacMeta.artist, 'Sora Duo');
+  assert.equal(flacMeta.album, 'Northward');
+  assert.equal(flacMeta.style, 'Jazz');
+  assert.equal(flacMeta.bpm, 96);
+
+  // Filename fallback when no embedded tags exist
+  const nameMeta = analyzeAudioMetadata(new Uint8Array([0, 1, 2, 3]), '04 - Miles Davis - Blue in Green.flac');
+  assert.equal(nameMeta.artist, 'Miles Davis');
+  assert.equal(nameMeta.title, 'Blue in Green');
+});
+
+test('resolveTrackMetadataAndCover extracts embedded art, caches covers, searches online, and falls back to neutral cover', async () => {
+  clearCoverCache();
+
+  const encodeTextFrame = (id: string, text: string): number[] => {
+    const payload = [0x03, ...Array.from(new TextEncoder().encode(text))];
+    const len = payload.length;
+    return [
+      ...Array.from(id).map((c) => c.charCodeAt(0)),
+      (len >> 24) & 0xff,
+      (len >> 16) & 0xff,
+      (len >> 8) & 0xff,
+      len & 0xff,
+      0x00,
+      0x00,
+      ...payload,
+    ];
+  };
+
+  // Build ID3v2.3 with TIT2/TPE1/TALB + APIC (>64 bytes)
+  const mime = Array.from('image/jpeg').map((c) => c.charCodeAt(0));
+  const fakeJpeg = new Array(96).fill(0xab);
+  fakeJpeg[0] = 0xff;
+  fakeJpeg[1] = 0xd8;
+  const apicBody = [0x00, ...mime, 0x00, 0x03, 0x00, ...fakeJpeg];
+  const apicFrame = [
+    0x41, 0x50, 0x49, 0x43,
+    (apicBody.length >> 24) & 0xff,
+    (apicBody.length >> 16) & 0xff,
+    (apicBody.length >> 8) & 0xff,
+    apicBody.length & 0xff,
+    0x00,
+    0x00,
+    ...apicBody,
+  ];
+  const frames = [
+    ...encodeTextFrame('TIT2', 'Track One'),
+    ...encodeTextFrame('TPE1', 'Studio Band'),
+    ...encodeTextFrame('TALB', 'Velvet Sessions'),
+    ...apicFrame,
+  ];
+  const tagSize = frames.length;
+  const mp3WithArt = new Uint8Array([
+    0x49, 0x44, 0x33, 0x03, 0x00, 0x00,
+    (tagSize >> 21) & 0x7f,
+    (tagSize >> 14) & 0x7f,
+    (tagSize >> 7) & 0x7f,
+    tagSize & 0x7f,
+    ...frames,
+  ]);
+  const fileWithArt = new File([mp3WithArt], '01_track_one.mp3', { type: 'audio/mpeg' });
+
+  let onlineCalls = 0;
+  const onlineStub = async (title: string) => {
+    onlineCalls++;
+    if (title === 'Online Track') return 'https://cdn.example.org/cover-600.jpg';
+    return null;
+  };
+
+  // 1. Embedded cover extracted + cached
+  const resEmbedded = await resolveTrackMetadataAndCover(fileWithArt, 'Fallback', undefined, {
+    onlineLookupFn: onlineStub,
+  });
+  assert.equal(resEmbedded.coverSource, 'embedded');
+  assert.ok(resEmbedded.coverUrl.startsWith('data:image/jpeg;base64,'));
+  assert.equal(resEmbedded.metadata.album, 'Velvet Sessions');
+  assert.equal(onlineCalls, 0);
+
+  const albumKey = buildCoverCacheKey('Track One', 'Studio Band', 'Velvet Sessions');
+  assert.equal(getCachedCover(albumKey)?.url, resEmbedded.coverUrl);
+
+  // 2. Second track from the same album (no embedded art) hits cache without calling online lookup
+  const framesNoArt = [
+    ...encodeTextFrame('TIT2', 'Track Two'),
+    ...encodeTextFrame('TPE1', 'Studio Band'),
+    ...encodeTextFrame('TALB', 'Velvet Sessions'),
+  ];
+  const mp3SameAlbum = new Uint8Array([
+    0x49, 0x44, 0x33, 0x03, 0x00, 0x00,
+    (framesNoArt.length >> 21) & 0x7f,
+    (framesNoArt.length >> 14) & 0x7f,
+    (framesNoArt.length >> 7) & 0x7f,
+    framesNoArt.length & 0x7f,
+    ...framesNoArt,
+  ]);
+  const fileSameAlbum = new File([mp3SameAlbum], '02_track_two.mp3', { type: 'audio/mpeg' });
+  const resCached = await resolveTrackMetadataAndCover(fileSameAlbum, 'Track Two', undefined, {
+    onlineLookupFn: onlineStub,
+  });
+  assert.equal(resCached.coverSource, 'cached');
+  assert.equal(resCached.coverUrl, resEmbedded.coverUrl);
+  assert.equal(onlineCalls, 0);
+
+  // 3. No embedded art & cache miss -> online search succeeds and caches result
+  const fileOnline = new File([new Uint8Array(32)], 'Indie Artist - Online Track.mp3', {
+    type: 'audio/mpeg',
+  });
+  const resOnline = await resolveTrackMetadataAndCover(fileOnline, 'Online Track', undefined, {
+    onlineLookupFn: onlineStub,
+  });
+  assert.equal(resOnline.coverSource, 'internet');
+  assert.equal(resOnline.coverUrl, 'https://cdn.example.org/cover-600.jpg');
+  assert.equal(onlineCalls, 1);
+
+  // 4. No embedded art, no cache, online lookup returns null -> neutral picture fallback
+  const fileNeutral = new File([new Uint8Array(32)], 'Unknown Band - Obscure Demo.wav', {
+    type: 'audio/wav',
+  });
+  const resNeutral = await resolveTrackMetadataAndCover(fileNeutral, 'Obscure Demo', undefined, {
+    onlineLookupFn: onlineStub,
+  });
+  assert.equal(resNeutral.coverSource, 'neutral');
+  assert.equal(resNeutral.coverUrl, NEUTRAL_COVER_DATA_URI);
+
+  // Neutral cover must never pollute the cache
+  setCachedCover('neutral-test', NEUTRAL_COVER_DATA_URI, 'internet');
+  assert.equal(getCachedCover('neutral-test'), null);
+  clearCoverCache();
+});
+
+
 
 
 
