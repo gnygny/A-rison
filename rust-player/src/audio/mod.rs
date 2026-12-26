@@ -99,11 +99,13 @@ impl EqBank {
     }
 }
 
-pub struct SonorDspEngine {
+pub struct AerisonDspEngine {
     pub sample_rate: u32,
 }
 
-impl SonorDspEngine {
+pub type SonorDspEngine = AerisonDspEngine;
+
+impl AerisonDspEngine {
     pub fn new(sample_rate: u32) -> Self {
         Self { sample_rate }
     }

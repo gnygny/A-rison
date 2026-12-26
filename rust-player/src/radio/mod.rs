@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const OPENSTATIONS_MASTER_URL: &str = "https://niftyopen.github.io/OpenStations/stations.json";
+pub const RADIO_BROWSER_PRIMARY_MIRROR: &str = "https://fi1.api.radio-browser.info";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenStation {
