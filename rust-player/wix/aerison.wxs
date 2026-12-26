@@ -1,0 +1,65 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Aerison"
+    Manufacturer="Aerison Audio"
+    Version="1.0.0.0"
+    UpgradeCode="8F4B7E2D-5C19-4A6B-9E3A-1D2F8B4C6A90"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Aerison">
+        <Component Id="MainExecutable" Guid="3A91F6C4-8D2B-4E7A-B51F-9C0E2D4A7B11">
+          <File Id="AerisonExe" Source="$(var.ExePath)" Name="Aerison.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Aerison">
+        <Component Id="StartMenuShortcut" Guid="7C2E4B91-1F3A-4D8C-8A6E-5B90D3F1E224">
+          <Shortcut
+            Id="AerisonStartMenuShortcut"
+            Name="Aerison"
+            Description="Aerison Hi-Fi Music and Radio Player"
+            Target="[INSTALLFOLDER]Aerison.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\AerisonAudio\Aerison"
+            Name="StartMenuShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="9E5D2A17-6B8C-4F1E-A43D-2C7F8E1A5B39">
+        <Shortcut
+          Id="AerisonDesktopShortcut"
+          Name="Aerison"
+          Description="Aerison Hi-Fi Music and Radio Player"
+          Target="[INSTALLFOLDER]Aerison.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\AerisonAudio\Aerison"
+          Name="DesktopShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="Aerison" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>

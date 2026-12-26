@@ -1,4 +1,4 @@
-name: Build Native Rust Aérison (Windows Portable, macOS, Linux, Android)
+name: Build Native Rust Aérison (Windows Portable & MSI, macOS, Linux, Android)
 
 on:
   push:
@@ -12,13 +12,10 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # 1. Windows Native Executable + Portable ZIP (No Electron)
+  # 1. Windows Native Executable + Portable ZIP + MSI Installer (No Electron)
   build-windows:
-    name: Windows x64 (Portable + Executable)
+    name: Windows x64 (Portable + MSI Installer)
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: rust-player
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,12 +28,20 @@ jobs:
         with:
           workspaces: rust-player
 
-      - name: Build static-CRT portable Windows binary
-        env:
-          RUSTFLAGS: '-C target-feature=+crt-static'
-        run: cargo build --release --no-default-features --bin aerison --target x86_64-pc-windows-msvc
+      - name: Build frontend bundle and embed into Rust workspace
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          npm run build
+          if (Test-Path rust-player/web-dist) { Remove-Item -Recurse -Force rust-player/web-dist }
+          Copy-Item -Recurse -Force dist rust-player/web-dist
+
+      - name: Build native Windows GUI executable
+        working-directory: rust-player
+        run: cargo build --release --no-default-features --features desktop-webview --bin aerison --target x86_64-pc-windows-msvc
 
       - name: Package Windows Portable ZIP
+        working-directory: rust-player
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-portable
@@ -44,19 +49,32 @@ jobs:
           "portable=true" | Out-File -FilePath dist-portable/aerison.portable.ini -Encoding utf8
           Compress-Archive -Path dist-portable/* -DestinationPath ../aerison-windows-x64-portable.zip -Force
 
+      - name: Build Windows MSI Installer (WiX)
+        working-directory: rust-player
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix
+          }
+          wix build wix/aerison.wxs -arch x64 -d ExePath=target/x86_64-pc-windows-msvc/release/aerison.exe -o ../aerison-windows-x64-setup.msi
+
       - name: Upload Windows Portable Artifact
         uses: actions/upload-artifact@v4
         with:
           name: aerison-windows-x64-portable
           path: aerison-windows-x64-portable.zip
 
+      - name: Upload Windows MSI Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aerison-windows-x64-msi
+          path: aerison-windows-x64-setup.msi
+
   # 2. macOS Native Universal Binary (Apple Silicon + Intel)
   build-macos:
     name: macOS Universal (arm64 + x64)
     runs-on: macos-latest
-    defaults:
-      run:
-        working-directory: rust-player
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,10 +87,18 @@ jobs:
         with:
           workspaces: rust-player
 
-      - name: Build macOS Apple Silicon & Intel binaries
+      - name: Build frontend bundle and embed into Rust workspace
         run: |
-          cargo build --release --no-default-features --bin aerison --target aarch64-apple-darwin
-          cargo build --release --no-default-features --bin aerison --target x86_64-apple-darwin
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+          rm -rf rust-player/web-dist
+          cp -R dist rust-player/web-dist
+
+      - name: Build macOS Apple Silicon & Intel binaries
+        working-directory: rust-player
+        run: |
+          cargo build --release --no-default-features --features desktop-webview --bin aerison --target aarch64-apple-darwin
+          cargo build --release --no-default-features --features desktop-webview --bin aerison --target x86_64-apple-darwin
           lipo -create -output ../aerison-macos-universal \
             target/aarch64-apple-darwin/release/aerison \
             target/x86_64-apple-darwin/release/aerison
@@ -88,18 +114,15 @@ jobs:
   build-linux:
     name: Linux PC x64
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust-player
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install ALSA headers
+      - name: Install ALSA, GTK3 & WebKitGTK 4.1 headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config
+          sudo apt-get install -y libasound2-dev pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
@@ -107,9 +130,17 @@ jobs:
         with:
           workspaces: rust-player
 
-      - name: Build Linux x64 native binary
+      - name: Build frontend bundle and embed into Rust workspace
         run: |
-          cargo build --release --no-default-features --bin aerison --target x86_64-unknown-linux-gnu
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+          rm -rf rust-player/web-dist
+          cp -R dist rust-player/web-dist
+
+      - name: Build Linux x64 native binary
+        working-directory: rust-player
+        run: |
+          cargo build --release --no-default-features --features desktop-webview --bin aerison --target x86_64-unknown-linux-gnu
           tar -czf ../aerison-linux-x64.tar.gz -C target/x86_64-unknown-linux-gnu/release aerison
 
       - name: Upload Linux Artifact

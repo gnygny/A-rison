@@ -15,7 +15,8 @@ name = "aerison"
 path = "src/main.rs"
 
 [features]
-default = ["desktop-gpui"]
+default = ["desktop-webview"]
+desktop-webview = ["dep:tao", "dep:wry", "dep:include_dir"]
 desktop-gpui = ["dep:gpui"]
 android-native = ["dep:jni", "dep:ndk-context"]
 
@@ -39,16 +40,19 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
-# GPU-accelerated native desktop UI (no Electron)
+# Optional GPUI desktop backend
 gpui = { version = "0.3", optional = true }
 
 # Android JNI bridge (native Rust audio + UI bridge)
 jni = { version = "0.21", optional = true }
 ndk-context = { version = "0.1", optional = true }
 
-# Low-latency desktop audio output (WASAPI / CoreAudio / ALSA); gated off Android so cargo-ndk avoids oboe C++ STL issues
+# Native desktop audio + OS windowing (WebView2 / WKWebView / WebKitGTK, zero Electron)
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = "0.15"
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+include_dir = { version = "0.7", optional = true }
 
 [profile.release]
 opt-level = 3

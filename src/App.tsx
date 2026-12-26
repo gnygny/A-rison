@@ -1001,15 +1001,38 @@ export default function App() {
     }
   };
 
+  // Native Rust desktop shell detection & IPC bridge (tao + wry)
+  const isNativeDesktop =
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { ipc?: { postMessage?: (msg: string) => void } }).ipc
+      ?.postMessage === 'function';
+
+  const postNativeIpc = useCallback((msg: string) => {
+    const ipc = (window as unknown as { ipc?: { postMessage?: (m: string) => void } }).ipc;
+    ipc?.postMessage?.(msg);
+  }, []);
+
+  const isFirstSizeSyncRef = useRef(true);
+  useEffect(() => {
+    if (!isNativeDesktop) return;
+    if (isFirstSizeSyncRef.current) {
+      isFirstSizeSyncRef.current = false;
+      return;
+    }
+    postNativeIpc(`size:${windowSize}`);
+  }, [isNativeDesktop, postNativeIpc, windowSize]);
+
   // 4 Borderless Resizable Window Chassis Classes + Floating Window elevation
-  const chassisClass = {
-    fullscreen: appearance.floatingWindow
-      ? 'h-[calc(100vh-32px)] w-[calc(100vw-32px)] shadow-[0_32px_96px_rgba(0,0,0,0.65)]'
-      : 'h-screen w-screen max-w-none max-h-none',
-    studio: 'h-[min(86vh,780px)] w-[min(94vw,1220px)] shadow-[0_32px_90px_rgba(0,0,0,0.65)]',
-    compact: 'h-[min(84vh,590px)] w-[min(94vw,760px)] shadow-[0_28px_72px_rgba(0,0,0,0.65)]',
-    widget: 'h-[178px] w-[min(94vw,430px)] shadow-[0_24px_64px_rgba(0,0,0,0.68)]',
-  }[windowSize];
+  const chassisClass = isNativeDesktop
+    ? 'h-screen w-screen max-w-none max-h-none'
+    : {
+        fullscreen: appearance.floatingWindow
+          ? 'h-[calc(100vh-32px)] w-[calc(100vw-32px)] shadow-[0_32px_96px_rgba(0,0,0,0.65)]'
+          : 'h-screen w-screen max-w-none max-h-none',
+        studio: 'h-[min(86vh,780px)] w-[min(94vw,1220px)] shadow-[0_32px_90px_rgba(0,0,0,0.65)]',
+        compact: 'h-[min(84vh,590px)] w-[min(94vw,760px)] shadow-[0_28px_72px_rgba(0,0,0,0.65)]',
+        widget: 'h-[178px] w-[min(94vw,430px)] shadow-[0_24px_64px_rgba(0,0,0,0.68)]',
+      }[windowSize];
 
   const activeScreenIndex = Math.max(0, SCREENS.findIndex((s) => s.id === activeScreen));
 
@@ -1106,7 +1129,14 @@ export default function App() {
       >
         {windowSize === 'widget' ? (
           /* SIZE 4: Borderless Micro Widget Mode */
-          <div className="flex h-full flex-col justify-between bg-[rgba(var(--panel-rgb),var(--panel-alpha))] p-3.5">
+          <div
+            onMouseDown={(e) => {
+              if (!isNativeDesktop) return;
+              if ((e.target as HTMLElement).closest('button,input,select,a')) return;
+              if (e.button === 0) postNativeIpc('window:drag');
+            }}
+            className="flex h-full flex-col justify-between bg-[rgba(var(--panel-rgb),var(--panel-alpha))] p-3.5"
+          >
             <div className="flex items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
                 <div className="h-14 w-14 shrink-0 overflow-hidden bg-[var(--well-bg)]">
@@ -1173,6 +1203,17 @@ export default function App() {
                 >
                   <KubaiIcons.SizeCompact size={15} />
                 </SwKey>
+                {isNativeDesktop && (
+                  <SwKey
+                    size="icon"
+                    aria-label="Close application"
+                    title="Close"
+                    onClick={() => postNativeIpc('window:close')}
+                    className="h-8 w-8"
+                  >
+                    <KubaiIcons.Close size={14} />
+                  </SwKey>
+                )}
               </div>
             </div>
 
@@ -1242,7 +1283,16 @@ export default function App() {
           /* SIZES 1, 2, 3: Full Screen, Studio Deck, Compact Rack */
           <>
             {/* Minimal Borderless Top Command Bar */}
-            <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-[var(--hairline)] bg-[rgba(var(--panel-rgb),var(--panel-alpha))] px-3.5">
+            <header
+              onMouseDown={(e) => {
+                if (!isNativeDesktop) return;
+                if ((e.target as HTMLElement).closest('button,input,select,a')) return;
+                if (e.button === 0) postNativeIpc('window:drag');
+              }}
+              className={`flex h-12 shrink-0 items-center justify-between gap-4 border-b border-[var(--hairline)] bg-[rgba(var(--panel-rgb),var(--panel-alpha))] px-3.5 ${
+                isNativeDesktop ? 'select-none' : ''
+              }`}
+            >
               <div className="flex items-center gap-3 min-w-0">
                 <span className="font-display text-base font-bold tracking-[0.08em] text-[var(--ink)] whitespace-nowrap shrink-0">
                   Aérison
@@ -1277,6 +1327,29 @@ export default function App() {
                     <Icon size={16} />
                   </button>
                 ))}
+                {isNativeDesktop && (
+                  <>
+                    <div className="mx-1 h-4 w-px bg-[var(--hairline)]" />
+                    <button
+                      type="button"
+                      aria-label="Minimize window"
+                      title="Minimize"
+                      onClick={() => postNativeIpc('window:minimize')}
+                      className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      <KubaiIcons.Minus size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Close application"
+                      title="Close"
+                      onClick={() => postNativeIpc('window:close')}
+                      className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[#E15554] hover:text-[#F18B8B] cursor-pointer"
+                    >
+                      <KubaiIcons.Close size={15} />
+                    </button>
+                  </>
+                )}
               </div>
             </header>
 
