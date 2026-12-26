@@ -1,0 +1,55 @@
+[package]
+name = "sonor-player"
+version = "1.0.0"
+edition = "2024"
+description = "Native Rust GPUI + CPU SIMD Hi-Fi Music Player supporting FLAC, OGG Vorbis, MP3, WAV, Shoutcast & Icecast"
+license = "MIT"
+
+[lib]
+name = "sonor_core"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "sonor"
+path = "src/main.rs"
+
+[features]
+default = ["desktop-gpui"]
+desktop-gpui = ["dep:gpui"]
+android-native = ["dep:jni", "dep:ndk-context"]
+
+[dependencies]
+# Core Audio Decoding: FLAC, OGG Vorbis, MP3, WAV
+symphonia = { version = "0.5.4", features = ["flac", "ogg", "vorbis", "mp3", "wav", "pcm", "isomp4"] }
+# Low-latency cross-platform audio output (WASAPI / CoreAudio / ALSA / Oboe)
+cpal = "0.15"
+# Lock-free ring buffer between CPU decoder thread and real-time audio callback
+ringbuf = "0.4"
+# Parametric 10-band biquad DSP equalizer
+biquad = "0.4"
+# Parallel CPU BPM & waveform analysis
+rayon = "1.10"
+# Async Shoutcast & Icecast HTTP streaming + OpenStations JSON sync
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+futures-util = "0.3"
+# Serialization for OpenStations JSON, playlists, EQ presets
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# GPU-accelerated native desktop UI (no Electron)
+gpui = { version = "0.1", optional = true }
+
+# Android JNI bridge (native Rust audio + UI bridge)
+jni = { version = "0.21", optional = true }
+ndk-context = { version = "0.1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

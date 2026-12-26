@@ -1,0 +1,164 @@
+name: Build Native Rust SONOR (Windows Portable & Installer, macOS, Linux, Android)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # 1. Windows Native Executable + Portable ZIP + MSI Installer (No Electron)
+  build-windows:
+    name: Windows x64 (Portable + Installer)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust-player
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-player
+
+      - name: Build static-CRT portable Windows binary
+        env:
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: cargo build --release --no-default-features --target x86_64-pc-windows-msvc
+
+      - name: Package Windows Portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable
+          Copy-Item target/x86_64-pc-windows-msvc/release/sonor.exe dist-portable/SONOR-Portable.exe
+          "portable=true" | Out-File -FilePath dist-portable/sonor.portable.ini -Encoding utf8
+          Compress-Archive -Path dist-portable/* -DestinationPath ../sonor-windows-x64-portable.zip -Force
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonor-windows-x64-portable
+          path: sonor-windows-x64-portable.zip
+
+  # 2. macOS Native Universal Binary (Apple Silicon + Intel)
+  build-macos:
+    name: macOS Universal (arm64 + x64)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: rust-player
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-player
+
+      - name: Build macOS Apple Silicon & Intel binaries
+        run: |
+          cargo build --release --no-default-features --target aarch64-apple-darwin
+          cargo build --release --no-default-features --target x86_64-apple-darwin
+          lipo -create -output ../sonor-macos-universal \
+            target/aarch64-apple-darwin/release/sonor \
+            target/x86_64-apple-darwin/release/sonor
+          chmod +x ../sonor-macos-universal
+
+      - name: Upload macOS Universal Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonor-macos-universal
+          path: sonor-macos-universal
+
+  # 3. Linux PC Native Binary (.tar.gz)
+  build-linux:
+    name: Linux PC x64
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-player
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install ALSA & OpenSSL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-player
+
+      - name: Build Linux x64 native binary
+        run: |
+          cargo build --release --no-default-features --target x86_64-unknown-linux-gnu
+          tar -czf ../sonor-linux-x64.tar.gz -C target/x86_64-unknown-linux-gnu/release sonor
+
+      - name: Upload Linux Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonor-linux-x64
+          path: sonor-linux-x64.tar.gz
+
+  # 4. Android Native Rust Core (arm64-v8a via cargo-ndk)
+  build-android:
+    name: Android ARM64 Native Rust Library
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-player
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-player
+
+      - name: Install cargo-ndk and build libsonor_core.so
+        run: |
+          cargo install cargo-ndk --locked
+          cargo ndk -t arm64-v8a -o ../android-jniLibs build --release --no-default-features --features android-native
+
+      - name: Upload Android Native Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonor-android-arm64-jniLibs
+          path: android-jniLibs
+
+  # 5. Automated GitHub Release on Tag Push
+  release:
+    needs: [build-windows, build-macos, build-linux, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*

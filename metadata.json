@@ -1,0 +1,6 @@
+{
+  "name": "SONOR — Rust GPUI Audio Instrument",
+  "description": "High-definition multi-format audio player (FLAC, OGG Vorbis, MP3, WAV, Shoutcast & Icecast) with parametric equalizer, OpenStations 3D radio globe & rotatable flat map, beat-aware Auto-DJ crossfader, and native Rust GPUI multi-platform build pipeline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,94 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+    --font-sans: 'Manrope', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+    --chassis-bg: #0C0E12;
+    --chassis-rgb: 12, 14, 18;
+    --panel-bg: #13161C;
+    --panel-rgb: 19, 22, 28;
+    --well-bg: #080A0D;
+    --well-rgb: 8, 10, 13;
+    --hairline: #252A34;
+    --hairline-strong: #4B5364;
+    --signal: #F26419;
+    --signal-rgb: 242, 100, 25;
+    --signal-ink: #0B0D10;
+    --ink: #ECEAE4;
+    --ink-muted: #8E96A4;
+    --panel-alpha: 1;
+    --chassis-alpha: 1;
+    --well-alpha: 1;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: var(--well-bg);
+    color: var(--ink);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ScriptWizards Instrument Kit recessed hardware scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--well-bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hairline);
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--hairline-strong);
+}
+
+/* Precision sliding view stage */
+.slide-stage-track {
+  transition: transform 320ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+/* Sliding 40-theme picker drawer */
+.theme-drawer-panel {
+  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+/* Reduced motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  .slide-stage-track,
+  .theme-drawer-panel,
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
