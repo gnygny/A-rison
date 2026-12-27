@@ -121,6 +121,17 @@ export const RustBuildModal: React.FC<RustBuildModalProps> = ({
             https://www.simspirit.com
           </a>
 
+          {/* Smallest Slow Glowing-to-Normal yomusic.top Link */}
+          <a
+            href="https://yomusic.top"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="about-yomusic-link"
+            className="yomusic-slow-glow mt-1 font-mono-tabular text-[10px] tracking-[0.14em] hover:underline"
+          >
+            yomusic.top
+          </a>
+
           {/* Current Version & Automatic GitHub Update Status */}
           <div className="mt-3 flex flex-col items-center gap-1">
             <span
