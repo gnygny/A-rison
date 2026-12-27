@@ -4,6 +4,7 @@ import { EqualizerView } from './components/EqualizerView';
 import { FileExplorerView } from './components/FileExplorerView';
 import { SwKey, SwKnob } from './components/InstrumentKit';
 import { KubaiIcons } from './components/KubaiIcons';
+import { LaunchSplash, type LaunchStage } from './components/LaunchSplash';
 import { PlayerStageView } from './components/PlayerStageView';
 import { LOVED_PLAYLIST_ID, PlaylistView } from './components/PlaylistView';
 import { RadioView } from './components/RadioView';
@@ -102,7 +103,10 @@ const SCREENS: {
 const STORAGE_KEYS = {
   playlists: 'sonor_playlists_v1',
   activePlaylistId: 'sonor_active_playlist_v1',
+  lastPlayedPlaylistId: 'sonor_last_played_playlist_v1',
   currentTrackId: 'sonor_current_track_v1',
+  lastPlayedTrackId: 'sonor_last_played_track_v1',
+  lastPlayedRadioId: 'sonor_last_played_radio_v1',
   stations: 'sonor_stations_v1',
   deletedStations: 'sonor_deleted_stations_v1',
   deletedStarterTracks: 'sonor_deleted_starter_tracks_v1',
@@ -292,9 +296,25 @@ export default function App() {
     );
   });
   const [activePlaylistId, setActivePlaylistId] = useState<string>(() => {
+    const lastPlayed = loadStoredString(STORAGE_KEYS.lastPlayedPlaylistId, '');
     const stored = loadStoredString(STORAGE_KEYS.activePlaylistId, '');
     const loaded = loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS);
-    if (stored === LOVED_PLAYLIST_ID || loaded.some((p) => p.id === stored)) {
+    if (lastPlayed && (lastPlayed === LOVED_PLAYLIST_ID || loaded.some((p) => p.id === lastPlayed))) {
+      return lastPlayed;
+    }
+    if (stored && (stored === LOVED_PLAYLIST_ID || loaded.some((p) => p.id === stored))) {
+      return stored;
+    }
+    return loaded[0]?.id ?? INITIAL_PLAYLISTS[0].id;
+  });
+  const [lastPlayedPlaylistId, setLastPlayedPlaylistId] = useState<string>(() => {
+    const lastPlayed = loadStoredString(STORAGE_KEYS.lastPlayedPlaylistId, '');
+    const stored = loadStoredString(STORAGE_KEYS.activePlaylistId, '');
+    const loaded = loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS);
+    if (lastPlayed && (lastPlayed === LOVED_PLAYLIST_ID || loaded.some((p) => p.id === lastPlayed))) {
+      return lastPlayed;
+    }
+    if (stored && (stored === LOVED_PLAYLIST_ID || loaded.some((p) => p.id === stored))) {
       return stored;
     }
     return loaded[0]?.id ?? INITIAL_PLAYLISTS[0].id;
@@ -423,6 +443,37 @@ export default function App() {
     [isUpgrading, updateResult]
   );
 
+  // Startup launch splash orchestration: transparent dancing hedgehog + spinning glow circle while hydrating
+  const [idbHydrated, setIdbHydrated] = useState(false);
+  const [launchStage, setLaunchStage] = useState<LaunchStage>('loading');
+  const launchStartedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    if (launchStage !== 'loading') return;
+    const isContentReady = idbHydrated && pqHydrated;
+    if (!isContentReady) {
+      // Safety cap so launch reveal always completes even if storage APIs stall
+      const safetyTimer = window.setTimeout(() => {
+        setLaunchStage('revealing');
+      }, 2600);
+      return () => window.clearTimeout(safetyTimer);
+    }
+    const elapsed = Date.now() - launchStartedAtRef.current;
+    const remainingMs = Math.max(0, 1300 - elapsed);
+    const revealTimer = window.setTimeout(() => {
+      setLaunchStage('revealing');
+    }, remainingMs);
+    return () => window.clearTimeout(revealTimer);
+  }, [idbHydrated, pqHydrated, launchStage]);
+
+  useEffect(() => {
+    if (launchStage !== 'revealing') return;
+    const doneTimer = window.setTimeout(() => {
+      setLaunchStage('done');
+    }, 760);
+    return () => window.clearTimeout(doneTimer);
+  }, [launchStage]);
+
   // Automatic non-blocking background update check on launch
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -482,17 +533,33 @@ export default function App() {
     };
   }, []);
 
+  const initialSavedTrackId = useMemo(
+    () =>
+      loadStoredString(STORAGE_KEYS.lastPlayedTrackId, '') ||
+      loadStoredString(STORAGE_KEYS.currentTrackId, ''),
+    []
+  );
+  const pendingRestoredTrackIdRef = useRef<string>(
+    initialSavedTrackId && !tracksById[initialSavedTrackId] ? initialSavedTrackId : ''
+  );
+  const userChangedTrackRef = useRef<boolean>(false);
+  const activePlaylistIdRef = useRef<string>(activePlaylistId);
+  activePlaylistIdRef.current = activePlaylistId;
+
   const [currentTrackId, setCurrentTrackId] = useState<string | null>(() => {
-    const savedId = loadStoredString(STORAGE_KEYS.currentTrackId, '');
-    if (savedId && tracksById[savedId]) return savedId;
+    if (initialSavedTrackId && tracksById[initialSavedTrackId]) return initialSavedTrackId;
     return Object.keys(tracksById)[0] ?? null;
   });
   const [activeRadioId, setActiveRadioId] = useState<string | null>(null);
+  const [lastPlayedRadioId, setLastPlayedRadioId] = useState<string | null>(() => {
+    const saved = loadStoredString(STORAGE_KEYS.lastPlayedRadioId, '');
+    return saved || null;
+  });
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState<number>(() => {
-    const savedId = loadStoredString(STORAGE_KEYS.currentTrackId, '');
-    const initial = (savedId && tracksById[savedId]) || Object.values(tracksById)[0];
+    const initial =
+      (initialSavedTrackId && tracksById[initialSavedTrackId]) || Object.values(tracksById)[0];
     return initial?.duration ?? 0;
   });
   const [volume, setVolume] = useState<number>(initialPlayback.volume);
@@ -584,23 +651,53 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.activePlaylistId, activePlaylistId);
+      const target = playlists.find((p) => p.id === activePlaylistId);
+      // Do not overwrite persisted active playlist with an unsaved empty draft
+      if (activePlaylistId === LOVED_PLAYLIST_ID || (target && target.trackIds.length > 0)) {
+        localStorage.setItem(STORAGE_KEYS.activePlaylistId, activePlaylistId);
+      }
     } catch {
       // ignore storage quota
     }
-  }, [activePlaylistId]);
+  }, [activePlaylistId, playlists]);
 
   useEffect(() => {
     try {
+      if (lastPlayedPlaylistId) {
+        localStorage.setItem(STORAGE_KEYS.lastPlayedPlaylistId, lastPlayedPlaylistId);
+      }
+    } catch {
+      // ignore storage quota
+    }
+  }, [lastPlayedPlaylistId]);
+
+  useEffect(() => {
+    // Do not clobber a pending restored IDB track ID before async hydration completes
+    if (pendingRestoredTrackIdRef.current && !userChangedTrackRef.current) return;
+    try {
       if (currentTrackId) {
         localStorage.setItem(STORAGE_KEYS.currentTrackId, currentTrackId);
+        localStorage.setItem(STORAGE_KEYS.lastPlayedTrackId, currentTrackId);
       } else {
         localStorage.removeItem(STORAGE_KEYS.currentTrackId);
+        localStorage.removeItem(STORAGE_KEYS.lastPlayedTrackId);
       }
     } catch {
       // ignore storage quota
     }
   }, [currentTrackId]);
+
+  useEffect(() => {
+    try {
+      if (lastPlayedRadioId) {
+        localStorage.setItem(STORAGE_KEYS.lastPlayedRadioId, lastPlayedRadioId);
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.lastPlayedRadioId);
+      }
+    } catch {
+      // ignore storage quota
+    }
+  }, [lastPlayedRadioId]);
 
   useEffect(() => {
     try {
@@ -697,46 +794,63 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const hydrateIdbLibrary = async () => {
-      const { tracks: idbTracks, coversById } = await loadLibrarySnapshotFromIdb();
-      if (!active) return;
-      if (idbTracks.length === 0 && Object.keys(coversById).length === 0) return;
+      try {
+        const { tracks: idbTracks, coversById } = await loadLibrarySnapshotFromIdb();
+        if (!active) return;
+        if (idbTracks.length === 0 && Object.keys(coversById).length === 0) return;
 
-      const restoredTrackIds: string[] = [];
-      setTracksById((prev) => {
-        const next = { ...prev };
-        for (const t of idbTracks) {
-          const coverHit = coversById[t.id];
-          const existing = next[t.id];
-          next[t.id] = {
-            ...t,
-            ...(existing ?? {}),
-            coverUrl: existing?.coverUrl || coverHit?.coverUrl || t.coverUrl,
-            coverSource: existing?.coverSource || coverHit?.coverSource || t.coverSource,
-          };
-          restoredTrackIds.push(t.id);
-        }
-        for (const [id, coverHit] of Object.entries(coversById)) {
-          if (next[id] && !next[id].coverUrl) {
-            next[id] = {
-              ...next[id],
-              coverUrl: coverHit.coverUrl,
-              coverSource: next[id].coverSource || coverHit.coverSource,
+        const restoredTrackIds: string[] = [];
+        setTracksById((prev) => {
+          const next = { ...prev };
+          for (const t of idbTracks) {
+            const coverHit = coversById[t.id];
+            const existing = next[t.id];
+            next[t.id] = {
+              ...t,
+              ...(existing ?? {}),
+              coverUrl: existing?.coverUrl || coverHit?.coverUrl || t.coverUrl,
+              coverSource: existing?.coverSource || coverHit?.coverSource || t.coverSource,
             };
+            restoredTrackIds.push(t.id);
+          }
+          for (const [id, coverHit] of Object.entries(coversById)) {
+            if (next[id] && !next[id].coverUrl) {
+              next[id] = {
+                ...next[id],
+                coverUrl: coverHit.coverUrl,
+                coverSource: next[id].coverSource || coverHit.coverSource,
+              };
+            }
+          }
+          return next;
+        });
+
+        if (restoredTrackIds.length > 0) {
+          setPlaylists((prev) => {
+            if (prev.length === 0) return prev;
+            const allExisting = new Set(prev.flatMap((pl) => pl.trackIds));
+            const missing = restoredTrackIds.filter((id) => !allExisting.has(id));
+            if (missing.length === 0) return prev;
+            return prev.map((pl, idx) =>
+              idx === 0 ? { ...pl, trackIds: Array.from(new Set([...missing, ...pl.trackIds])) } : pl
+            );
+          });
+        }
+
+        // Restore the last played imported track once IDB hydration finishes
+        const wantedId = pendingRestoredTrackIdRef.current;
+        if (wantedId && !userChangedTrackRef.current) {
+          const matched = idbTracks.find((t) => t.id === wantedId);
+          if (matched) {
+            pendingRestoredTrackIdRef.current = '';
+            setCurrentTrackId(matched.id);
+            setDuration(matched.duration);
           }
         }
-        return next;
-      });
-
-      if (restoredTrackIds.length > 0) {
-        setPlaylists((prev) => {
-          if (prev.length === 0) return prev;
-          const allExisting = new Set(prev.flatMap((pl) => pl.trackIds));
-          const missing = restoredTrackIds.filter((id) => !allExisting.has(id));
-          if (missing.length === 0) return prev;
-          return prev.map((pl, idx) =>
-            idx === 0 ? { ...pl, trackIds: Array.from(new Set([...missing, ...pl.trackIds])) } : pl
-          );
-        });
+      } catch {
+        // Ignore IndexedDB unavailability in restricted environments
+      } finally {
+        if (active) setIdbHydrated(true);
       }
     };
     void hydrateIdbLibrary();
@@ -768,6 +882,15 @@ export default function App() {
             });
             return next;
           });
+          const wantedId = pendingRestoredTrackIdRef.current;
+          if (wantedId && !userChangedTrackRef.current) {
+            const matched = payload.tracks.find((t) => t.id === wantedId);
+            if (matched) {
+              pendingRestoredTrackIdRef.current = '';
+              setCurrentTrackId(matched.id);
+              setDuration(matched.duration);
+            }
+          }
         }
         if (Array.isArray(payload.radioStations) && payload.radioStations.length > 0) {
           const deletedSet = new Set(deletedStationIdsRef.current);
@@ -1086,8 +1209,13 @@ export default function App() {
         const resolvedUrl = await resolveTrackSourceForPlayback(playableTrack);
         if (!resolvedUrl) {
           // NEVER auto-delete the track: keep it in Player & Playlists until explicitly deleted by user
+          userChangedTrackRef.current = true;
+          pendingRestoredTrackIdRef.current = '';
           setActiveRadioId(null);
           setCurrentTrackId(playableTrack.id);
+          if (activePlaylistIdRef.current) {
+            setLastPlayedPlaylistId(activePlaylistIdRef.current);
+          }
           setDuration(playableTrack.duration);
           setCurrentTime(0);
           setIsPlaying(false);
@@ -1102,8 +1230,13 @@ export default function App() {
         }
       }
 
+      userChangedTrackRef.current = true;
+      pendingRestoredTrackIdRef.current = '';
       setActiveRadioId(null);
       setCurrentTrackId(playableTrack.id);
+      if (activePlaylistIdRef.current) {
+        setLastPlayedPlaylistId(activePlaylistIdRef.current);
+      }
       setDuration(playableTrack.duration);
       setCurrentTime(0);
       setIsPlaying(true);
@@ -1121,8 +1254,13 @@ export default function App() {
 
   const triggerAutoDjBlend = useCallback(async (target: Track) => {
     if (!engineRef.current) return;
+    userChangedTrackRef.current = true;
+    pendingRestoredTrackIdRef.current = '';
     setActiveRadioId(null);
     setCurrentTrackId(target.id);
+    if (activePlaylistIdRef.current) {
+      setLastPlayedPlaylistId(activePlaylistIdRef.current);
+    }
     setDuration(target.duration);
     setCurrentTime(0);
     setIsPlaying(true);
@@ -1242,11 +1380,17 @@ export default function App() {
       return;
     }
     if (currentRadio) {
+      setLastPlayedRadioId(currentRadio.id);
       setIsPlaying(true);
       await engineRef.current?.playRadioStation(currentRadio);
       return;
     }
     if (currentTrack) {
+      userChangedTrackRef.current = true;
+      pendingRestoredTrackIdRef.current = '';
+      if (activePlaylistIdRef.current) {
+        setLastPlayedPlaylistId(activePlaylistIdRef.current);
+      }
       setIsPlaying(true);
       if (currentTime > 0 && currentTime < duration) {
         await engineRef.current?.resume();
@@ -1295,6 +1439,7 @@ export default function App() {
   );
 
   const handlePlayRadio = async (station: RadioStation) => {
+    setLastPlayedRadioId(station.id);
     if (activeRadioId === station.id && isPlaying) {
       engineRef.current?.stop();
       setIsPlaying(false);
@@ -1549,27 +1694,48 @@ export default function App() {
   };
 
   // Playlist operations
-  const handleCreatePlaylist = (name: string) => {
+  const handleCreatePlaylist = (name: string): string => {
     const created: Playlist = {
-      id: `pl-${Date.now()}`,
+      id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name,
       description: 'Custom curated tracklist',
       createdAt: new Date().toISOString().slice(0, 10),
-      trackIds: currentTrackId ? [currentTrackId] : [],
+      trackIds: [],
     };
     setPlaylists((prev) => [...prev, created]);
     setActivePlaylistId(created.id);
+    return created.id;
+  };
+
+  const handleAddTracksToPlaylist = (playlistId: string, trackIds: string[]) => {
+    if (trackIds.length === 0) return;
+    setPlaylists((prev) =>
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        const merged = Array.from(new Set([...pl.trackIds, ...trackIds]));
+        return { ...pl, trackIds: merged };
+      })
+    );
+    setStatusNote(`Added ${trackIds.length} track(s) from player to playlist`);
   };
 
   const handleRenamePlaylist = (id: string, name: string) => {
     setPlaylists((prev) => prev.map((p) => (p.id === id ? { ...p, name } : p)));
   };
 
-  const handleDeletePlaylist = (id: string) => {
+  const handleDeletePlaylist = (id: string, restorePlaylistId?: string) => {
     setPlaylists((prev) => {
       const next = prev.filter((p) => p.id !== id);
-      if (next.length > 0 && activePlaylistId === id) {
-        setActivePlaylistId(next[0].id);
+      const fallbackId =
+        restorePlaylistId &&
+        (restorePlaylistId === LOVED_PLAYLIST_ID || next.some((p) => p.id === restorePlaylistId))
+          ? restorePlaylistId
+          : next[0]?.id ?? LOVED_PLAYLIST_ID;
+      if (activePlaylistId === id && fallbackId) {
+        setActivePlaylistId(fallbackId);
+      }
+      if (lastPlayedPlaylistId === id && fallbackId) {
+        setLastPlayedPlaylistId(fallbackId);
       }
       return next;
     });
@@ -1953,8 +2119,13 @@ export default function App() {
         if (e.currentTarget === e.target) setIsDraggingFiles(false);
       }}
       onDrop={handleGlobalDrop}
-      className="relative flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-[var(--well-bg)]"
+      className={`relative flex h-[100dvh] w-screen items-center justify-center overflow-hidden transition-colors duration-700 ease-out ${
+        launchStage === 'loading' ? 'bg-transparent' : 'bg-[var(--well-bg)]'
+      }`}
     >
+      {/* Launch Splash: transparent background, dancing hedgehog + spinning glow circle + Aérison */}
+      <LaunchSplash stage={launchStage} />
+
       {/* Optional Full-Bleed Background Image or Video Layer */}
       {appearance.backgroundType === 'image' && appearance.backgroundUrl && (
         <img
@@ -1962,7 +2133,9 @@ export default function App() {
           alt=""
           aria-hidden="true"
           data-testid="bg-media-image"
-          className="pointer-events-none fixed inset-0 z-0 h-full w-full object-cover"
+          className={`pointer-events-none fixed inset-0 z-0 h-full w-full object-cover transition-opacity duration-700 ease-out ${
+            launchStage === 'loading' ? 'opacity-0' : 'opacity-100'
+          }`}
         />
       )}
       {appearance.backgroundType === 'video' && appearance.backgroundUrl && (
@@ -1974,14 +2147,16 @@ export default function App() {
           playsInline
           aria-hidden="true"
           data-testid="bg-media-video"
-          className="pointer-events-none fixed inset-0 z-0 h-full w-full object-cover"
+          className={`pointer-events-none fixed inset-0 z-0 h-full w-full object-cover transition-opacity duration-700 ease-out ${
+            launchStage === 'loading' ? 'opacity-0' : 'opacity-100'
+          }`}
         />
       )}
       {appearance.backgroundType !== 'none' && appearance.backgroundUrl && (
         <div
           aria-hidden="true"
-          className="pointer-events-none fixed inset-0 z-0 bg-black"
-          style={{ opacity: appearance.backgroundDim / 100 }}
+          className="pointer-events-none fixed inset-0 z-0 bg-black transition-opacity duration-700 ease-out"
+          style={{ opacity: launchStage === 'loading' ? 0 : appearance.backgroundDim / 100 }}
         />
       )}
 
@@ -2015,9 +2190,10 @@ export default function App() {
         </div>
       )}
 
-      {/* Borderless Resizable Player Application Shell */}
+      {/* Borderless Resizable Player Application Shell — fades gradually from transparency to normal centered in window */}
       <div
         data-testid="player-shell"
+        data-launch-stage={launchStage}
         style={
           appearance.transparentPlayer
             ? {
@@ -2026,9 +2202,11 @@ export default function App() {
               }
             : undefined
         }
-        className={`relative z-10 flex flex-col overflow-hidden bg-[rgba(var(--chassis-rgb),var(--chassis-alpha))] transition-all duration-300 ease-out ${
-          appearance.floatingWindow ? 'ring-1 ring-[var(--hairline-strong)]' : ''
-        } ${chassisClass}`}
+        className={`relative z-10 flex flex-col overflow-hidden bg-[rgba(var(--chassis-rgb),var(--chassis-alpha))] origin-center transition-[opacity,transform] duration-700 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+          launchStage === 'loading'
+            ? 'pointer-events-none opacity-0 scale-[0.95]'
+            : 'opacity-100 scale-100'
+        } ${appearance.floatingWindow ? 'ring-1 ring-[var(--hairline-strong)]' : ''} ${chassisClass}`}
       >
         {windowSize === 'widget' ? (
           /* SIZE 4: Borderless Micro Widget Mode */
@@ -2498,10 +2676,12 @@ export default function App() {
                       currentTrackId={currentTrackId}
                       isPlaying={isPlaying}
                       isRadioActive={Boolean(currentRadio)}
+                      isScreenActive={activeScreen === 'playlists'}
                       lovedTrackIds={lovedTrackIds}
                       pqVaultUpdatedAt={pqVaultUpdatedAt}
                       onSelectPlaylist={setActivePlaylistId}
                       onCreatePlaylist={handleCreatePlaylist}
+                      onAddTracksToPlaylist={handleAddTracksToPlaylist}
                       onRenamePlaylist={handleRenamePlaylist}
                       onDeletePlaylist={handleDeletePlaylist}
                       onReorderTracks={handleReorderTracks}
@@ -2592,6 +2772,8 @@ export default function App() {
                     <RadioView
                       stations={stations}
                       activeStationId={activeRadioId}
+                      lastPlayedStationId={lastPlayedRadioId}
+                      isScreenActive={activeScreen === 'radio'}
                       isPlaying={isPlaying}
                       onPlayStation={handlePlayRadio}
                       onAddStation={(st) => {
@@ -2614,6 +2796,9 @@ export default function App() {
                           handleStop();
                           setActiveRadioId(null);
                         }
+                        if (lastPlayedRadioId === id) {
+                          setLastPlayedRadioId(null);
+                        }
                         setDeletedStationIds((prev) => Array.from(new Set([...prev, id])));
                         setStations((prev) => prev.filter((item) => item.id !== id));
                       }}
@@ -2622,6 +2807,9 @@ export default function App() {
                         if (activeRadioId && removeSet.has(activeRadioId)) {
                           handleStop();
                           setActiveRadioId(null);
+                        }
+                        if (lastPlayedRadioId && removeSet.has(lastPlayedRadioId)) {
+                          setLastPlayedRadioId(null);
                         }
                         setDeletedStationIds((prev) => Array.from(new Set([...prev, ...ids])));
                         setStations((prev) => prev.filter((item) => !removeSet.has(item.id)));

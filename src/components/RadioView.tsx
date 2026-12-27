@@ -30,6 +30,8 @@ import { SwipeToDeleteRow, TRASH_VANISH_DURATION_MS } from './SwipeDeleteItem';
 interface RadioViewProps {
   stations: RadioStation[];
   activeStationId: string | null;
+  lastPlayedStationId?: string | null;
+  isScreenActive?: boolean;
   isPlaying: boolean;
   onPlayStation: (station: RadioStation) => void;
   onAddStation: (station: RadioStation) => boolean;
@@ -137,6 +139,8 @@ https://sdr.k6kph.org/stream/20m-cw.mp3`;
 export const RadioView: React.FC<RadioViewProps> = ({
   stations,
   activeStationId,
+  lastPlayedStationId = null,
+  isScreenActive = false,
   isPlaying,
   onPlayStation,
   onAddStation,
@@ -153,11 +157,21 @@ export const RadioView: React.FC<RadioViewProps> = ({
   mobileContextMenuOpen = false,
   mobileMainMenuOpen = false,
 }) => {
-  const [activeCategory, setActiveCategory] = useState<RadioCategory>('broadcast');
+  const initialMemoryStation = useMemo(
+    () =>
+      lastPlayedStationId
+        ? stations.find((s) => s.id === lastPlayedStationId) ?? null
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const [activeCategory, setActiveCategory] = useState<RadioCategory>(
+    () => initialMemoryStation?.category ?? 'broadcast'
+  );
   const [groupMode, setGroupMode] = useState<RadioGroupMode>('country');
   const [countryPresentation, setCountryPresentation] = useState<CountryPresentationMode>('list');
   const [selectedStationId, setSelectedStationId] = useState<string | null>(
-    stations[0]?.id ?? null
+    () => initialMemoryStation?.id ?? stations[0]?.id ?? null
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [syncMessage, setSyncMessage] = useState('');
@@ -171,7 +185,10 @@ export const RadioView: React.FC<RadioViewProps> = ({
   const [draggingStationIds, setDraggingStationIds] = useState<string[]>([]);
   const [isTrashOver, setIsTrashOver] = useState(false);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
-  const shouldScrollToSelectedRef = useRef(false);
+  const shouldScrollToSelectedRef = useRef(Boolean(initialMemoryStation));
+  const userSelectedStationRef = useRef(false);
+  const restoredMemoryStationRef = useRef(Boolean(initialMemoryStation));
+  const wasScreenActiveRef = useRef(isScreenActive);
   const deleteTimersRef = useRef<number[]>([]);
 
   useEffect(() => {
@@ -289,7 +306,27 @@ export const RadioView: React.FC<RadioViewProps> = ({
     }
   }, [stations]);
 
-  // Keep selected radio visible ONLY when returning from Globe/Map or switching group views.
+  // Restore last played radio station if it arrives asynchronously from the encrypted vault or Radio-Browser API
+  useEffect(() => {
+    if (restoredMemoryStationRef.current || userSelectedStationRef.current) return;
+    if (!lastPlayedStationId) return;
+    const matched = stations.find((s) => s.id === lastPlayedStationId);
+    if (!matched) return;
+    restoredMemoryStationRef.current = true;
+    setSelectedStationId(matched.id);
+    setActiveCategory(matched.category ?? 'broadcast');
+    shouldScrollToSelectedRef.current = true;
+  }, [lastPlayedStationId, stations]);
+
+  // Scroll to the pointed/remembered station once when entering the Radio screen
+  useEffect(() => {
+    if (isScreenActive && !wasScreenActiveRef.current && selectedStationId) {
+      shouldScrollToSelectedRef.current = true;
+    }
+    wasScreenActiveRef.current = isScreenActive;
+  }, [isScreenActive, selectedStationId]);
+
+  // Keep selected radio visible ONLY when returning from Globe/Map, entering Radio screen, or switching group views.
   // Never scrolls when clicking, selecting, or deleting a station inside the list window.
   useEffect(() => {
     if (!shouldScrollToSelectedRef.current) return;
@@ -313,9 +350,10 @@ export const RadioView: React.FC<RadioViewProps> = ({
         container.scrollTo({ top: desiredTop, behavior: 'smooth' });
       }
     }
-  }, [groupMode, countryPresentation, activeCategory, selectedStationId]);
+  }, [groupMode, countryPresentation, activeCategory, selectedStationId, isScreenActive]);
 
   const handleSelectStation = (station: RadioStation) => {
+    userSelectedStationRef.current = true;
     setSelectedStationId(station.id);
     const cat: RadioCategory = station.category ?? 'broadcast';
     if (cat !== activeCategory) {
@@ -1250,6 +1288,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                             data-testid={isHam ? 'ham-station-card' : 'broadcast-station-card'}
                             data-station-id={st.id}
                             data-selected={isSel ? 'true' : 'false'}
+                            data-last-played={st.id === lastPlayedStationId ? 'true' : 'false'}
                             data-deleting={isDeleting ? 'true' : 'false'}
                             draggable={!isDeleting}
                             onDragStart={(e) => {
@@ -1272,6 +1311,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                             }}
                             onClick={() => {
                               if (isDeleting) return;
+                              userSelectedStationRef.current = true;
                               setSelectedStationId(st.id);
                               if (deleteSelectionMode) {
                                 toggleDeleteSelection(st.id);

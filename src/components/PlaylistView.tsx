@@ -14,12 +14,14 @@ interface PlaylistViewProps {
   currentTrackId: string | null;
   isPlaying: boolean;
   isRadioActive: boolean;
+  isScreenActive?: boolean;
   lovedTrackIds: string[];
   pqVaultUpdatedAt: string | null;
   onSelectPlaylist: (id: string) => void;
-  onCreatePlaylist: (name: string) => void;
+  onCreatePlaylist: (name: string) => string;
+  onAddTracksToPlaylist: (playlistId: string, trackIds: string[]) => void;
   onRenamePlaylist: (id: string, name: string) => void;
-  onDeletePlaylist: (id: string) => void;
+  onDeletePlaylist: (id: string, restorePlaylistId?: string) => void;
   onReorderTracks: (playlistId: string, fromIdx: number, toIdx: number) => void;
   onSmartBpmRandomize: (playlistId: string) => void;
   onRemoveTrackFromPlaylist: (playlistId: string, trackId: string) => void;
@@ -41,10 +43,12 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   currentTrackId,
   isPlaying,
   isRadioActive,
+  isScreenActive = true,
   lovedTrackIds,
   pqVaultUpdatedAt,
   onSelectPlaylist,
   onCreatePlaylist,
+  onAddTracksToPlaylist,
   onRenamePlaylist,
   onDeletePlaylist,
   onReorderTracks,
@@ -64,6 +68,14 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   const [modalMode, setModalMode] = useState<'create' | 'rename' | null>(null);
   const [nameDraft, setNameDraft] = useState('');
   const [nameError, setNameError] = useState('');
+  const [pendingNewPlaylist, setPendingNewPlaylist] = useState<{
+    id: string;
+    name: string;
+    previousPlaylistId: string;
+  } | null>(null);
+  const [trackPickerOpen, setTrackPickerOpen] = useState(false);
+  const [trackPickerSelectedIds, setTrackPickerSelectedIds] = useState<string[]>([]);
+  const [trackPickerQuery, setTrackPickerQuery] = useState('');
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -79,6 +91,14 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   const pqImportRef = useRef<HTMLInputElement | null>(null);
   const trackListScrollRef = useRef<HTMLDivElement | null>(null);
   const deleteTimersRef = useRef<number[]>([]);
+  const pendingNewPlaylistRef = useRef<{
+    id: string;
+    name: string;
+    previousPlaylistId: string;
+  } | null>(null);
+  pendingNewPlaylistRef.current = pendingNewPlaylist;
+  const playlistsRef = useRef<Playlist[]>(playlists);
+  playlistsRef.current = playlists;
 
   useEffect(() => {
     return () => {
@@ -126,6 +146,63 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
       setSelectionMode(false);
     }
   }, [tracks]);
+
+  // If a pending newly created playlist receives tracks (via picker or drag-and-drop), mark it finalized
+  useEffect(() => {
+    if (!pendingNewPlaylist) return;
+    const live = playlists.find((p) => p.id === pendingNewPlaylist.id);
+    if (!live || live.trackIds.length > 0) {
+      pendingNewPlaylistRef.current = null;
+      setPendingNewPlaylist(null);
+    }
+  }, [playlists, pendingNewPlaylist]);
+
+  const discardPendingEmptyPlaylistIfNeeded = (overrideRestoreId?: string) => {
+    const pending = pendingNewPlaylistRef.current;
+    if (!pending) return;
+    const live = playlistsRef.current.find((p) => p.id === pending.id);
+    pendingNewPlaylistRef.current = null;
+    setPendingNewPlaylist(null);
+    setTrackPickerOpen(false);
+    setTrackPickerSelectedIds([]);
+    setTrackPickerQuery('');
+    if (live && live.trackIds.length === 0) {
+      onDeletePlaylist(pending.id, overrideRestoreId ?? pending.previousPlaylistId);
+    }
+  };
+
+  // Auto-remove empty newly created tracklist if user leaves the Playlists panel without adding tracks
+  useEffect(() => {
+    if (!isScreenActive && pendingNewPlaylistRef.current) {
+      discardPendingEmptyPlaylistIfNeeded();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isScreenActive]);
+
+  const allPlayerTracks = useMemo(() => Object.values(tracksById), [tracksById]);
+
+  const activeTrackIdSet = useMemo(
+    () => new Set(activePlaylist?.trackIds ?? []),
+    [activePlaylist]
+  );
+
+  const filteredPickerTracks = useMemo(() => {
+    const q = trackPickerQuery.trim().toLowerCase();
+    if (!q) return allPlayerTracks;
+    return allPlayerTracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.artist.toLowerCase().includes(q) ||
+        t.album.toLowerCase().includes(q) ||
+        t.style.toLowerCase().includes(q) ||
+        t.format.toLowerCase().includes(q)
+    );
+  }, [allPlayerTracks, trackPickerQuery]);
+
+  const selectablePickerTracks = useMemo(
+    () => filteredPickerTracks.filter((t) => !activeTrackIdSet.has(t.id)),
+    [filteredPickerTracks, activeTrackIdSet]
+  );
 
   const exitSelectionMode = () => {
     setSelectionMode(false);
@@ -242,6 +319,9 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   };
 
   const openCreateModal = () => {
+    if (pendingNewPlaylistRef.current) {
+      discardPendingEmptyPlaylistIfNeeded();
+    }
     setNameDraft('');
     setNameError('');
     setModalMode('create');
@@ -254,6 +334,53 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
     setModalMode('rename');
   };
 
+  const openPlayerTrackPicker = () => {
+    if (!activePlaylist || isLovedActive) return;
+    exitSelectionMode();
+    setTrackPickerSelectedIds([]);
+    setTrackPickerQuery('');
+    setTrackPickerOpen(true);
+  };
+
+  const handleTogglePickerTrack = (trackId: string) => {
+    if (activeTrackIdSet.has(trackId)) return;
+    setTrackPickerSelectedIds((prev) =>
+      prev.includes(trackId) ? prev.filter((id) => id !== trackId) : [...prev, trackId]
+    );
+  };
+
+  const handleTogglePickerSelectAll = () => {
+    const selectableIds = selectablePickerTracks.map((t) => t.id);
+    if (selectableIds.length === 0) return;
+    const allPicked = selectableIds.every((id) => trackPickerSelectedIds.includes(id));
+    if (allPicked) {
+      const removeSet = new Set(selectableIds);
+      setTrackPickerSelectedIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    } else {
+      setTrackPickerSelectedIds((prev) => Array.from(new Set([...prev, ...selectableIds])));
+    }
+  };
+
+  const handleConfirmAddPickedTracks = () => {
+    if (!activePlaylist || isLovedActive || trackPickerSelectedIds.length === 0) return;
+    onAddTracksToPlaylist(activePlaylist.id, trackPickerSelectedIds);
+    pendingNewPlaylistRef.current = null;
+    setPendingNewPlaylist(null);
+    setTrackPickerOpen(false);
+    setTrackPickerSelectedIds([]);
+    setTrackPickerQuery('');
+  };
+
+  const handleCloseTrackPicker = () => {
+    if (pendingNewPlaylistRef.current && pendingNewPlaylistRef.current.id === activePlaylist?.id) {
+      discardPendingEmptyPlaylistIfNeeded();
+      return;
+    }
+    setTrackPickerOpen(false);
+    setTrackPickerSelectedIds([]);
+    setTrackPickerQuery('');
+  };
+
   const handleSaveModal = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = nameDraft.trim();
@@ -262,7 +389,15 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
       return;
     }
     if (modalMode === 'create') {
-      onCreatePlaylist(cleaned);
+      const previousPlaylistId = activePlaylist?.id ?? playlists[0]?.id ?? '';
+      const createdId = onCreatePlaylist(cleaned);
+      const draft = { id: createdId, name: cleaned, previousPlaylistId };
+      pendingNewPlaylistRef.current = draft;
+      setPendingNewPlaylist(draft);
+      setTrackPickerSelectedIds([]);
+      setTrackPickerQuery('');
+      setTrackPickerOpen(true);
+      exitSelectionMode();
     } else if (modalMode === 'rename' && activePlaylist && !isLovedActive) {
       onRenamePlaylist(activePlaylist.id, cleaned);
     }
@@ -485,12 +620,24 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                     <SwKey
                       size="sm"
                       active={pl.id === activePlaylist?.id}
+                      aria-pressed={pl.id === activePlaylist?.id}
                       led
                       data-testid={isLovedItem ? 'playlist-tab-loved' : 'playlist-tab-item'}
                       data-playlist-id={pl.id}
+                      data-active={pl.id === activePlaylist?.id ? 'true' : 'false'}
                       data-deleting={isDeletingPlaylist ? 'true' : 'false'}
                       onClick={() => {
                         if (isDeletingPlaylist) return;
+                        if (
+                          pendingNewPlaylistRef.current &&
+                          pendingNewPlaylistRef.current.id !== pl.id
+                        ) {
+                          discardPendingEmptyPlaylistIfNeeded(pl.id);
+                        } else if (pl.id !== activePlaylist?.id) {
+                          setTrackPickerOpen(false);
+                          setTrackPickerSelectedIds([]);
+                          setTrackPickerQuery('');
+                        }
                         onSelectPlaylist(pl.id);
                         exitSelectionMode();
                       }}
@@ -601,26 +748,189 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
           )}
         </SwFrame>
 
-        {/* Tracklist Surface (List or Cover Grid) + Trash Selection & Drag-to-Trash Bar */}
+        {/* Tracklist Surface (List, Cover Grid, or Player Track Picker Menu) */}
         <SwFrame
           label={
-            selectionMode
-              ? `${activePlaylist?.name ?? 'TRACKLIST'} · SELECTION MODE · PLAYLIST ONLY`
-              : isLovedActive
-                ? 'LOVED TRACKS · DECRYPTED FROM QUANTUM-RESISTANT VAULT'
-                : `${activePlaylist?.name ?? 'TRACKLIST'} · CLICK TO PLAY · DRAG TO REORDER`
+            trackPickerOpen && !isLovedActive
+              ? `${activePlaylist?.name ?? 'NEW TRACKLIST'} · SELECT TRACKS FROM PLAYER`
+              : selectionMode
+                ? `${activePlaylist?.name ?? 'TRACKLIST'} · SELECTION MODE · PLAYLIST ONLY`
+                : isLovedActive
+                  ? 'LOVED TRACKS · DECRYPTED FROM QUANTUM-RESISTANT VAULT'
+                  : `${activePlaylist?.name ?? 'TRACKLIST'} · CLICK TO PLAY · DRAG TO REORDER`
           }
           rightSlot={
             <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-              {selectionMode
-                ? `${selectedTrackIds.length} SELECTED`
-                : displayMode === 'covers'
-                  ? 'COVER GALLERY'
-                  : 'TABULAR LIST'}
+              {trackPickerOpen && !isLovedActive
+                ? `${trackPickerSelectedIds.length} SELECTED · ${allPlayerTracks.length} IN PLAYER`
+                : selectionMode
+                  ? `${selectedTrackIds.length} SELECTED`
+                  : displayMode === 'covers'
+                    ? 'COVER GALLERY'
+                    : 'TABULAR LIST'}
             </span>
           }
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
+          {/* Player Track Picker Menu (shown automatically on new empty tracklist creation, or on demand) */}
+          {trackPickerOpen && !isLovedActive ? (
+            <div
+              data-testid="playlist-player-track-picker"
+              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.72)] px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                  <div className="relative flex-1 min-w-[180px] max-w-sm">
+                    <input
+                      type="text"
+                      data-testid="playlist-picker-search"
+                      value={trackPickerQuery}
+                      onChange={(e) => setTrackPickerQuery(e.target.value)}
+                      placeholder="Filter player tracks by title, artist, album..."
+                      aria-label="Filter tracks stored in player"
+                      className="min-h-[34px] w-full border border-[var(--hairline-strong)] bg-[var(--well-bg)] px-2.5 text-xs text-[var(--ink)] placeholder-[var(--ink-muted)] focus:border-[var(--signal)] focus:outline-none"
+                    />
+                  </div>
+                  <SwKey
+                    size="sm"
+                    data-testid="playlist-picker-select-all"
+                    disabled={selectablePickerTracks.length === 0}
+                    onClick={handleTogglePickerSelectAll}
+                  >
+                    {selectablePickerTracks.length > 0 &&
+                    selectablePickerTracks.every((t) => trackPickerSelectedIds.includes(t.id))
+                      ? 'Deselect All'
+                      : 'Select All'}
+                  </SwKey>
+                  {trackPickerSelectedIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTrackPickerSelectedIds([])}
+                      className="font-mono-tabular text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      Clear ({trackPickerSelectedIds.length})
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <SwKey
+                    size="sm"
+                    variant="primary"
+                    data-testid="playlist-picker-add-btn"
+                    disabled={trackPickerSelectedIds.length === 0}
+                    onClick={handleConfirmAddPickedTracks}
+                  >
+                    <KubaiIcons.Plus size={14} />
+                    <span>
+                      Add Selected
+                      {trackPickerSelectedIds.length > 0
+                        ? ` (${trackPickerSelectedIds.length})`
+                        : ''}
+                    </span>
+                  </SwKey>
+                  <SwKey
+                    size="sm"
+                    data-testid="playlist-picker-cancel-btn"
+                    onClick={handleCloseTrackPicker}
+                  >
+                    {pendingNewPlaylist && pendingNewPlaylist.id === activePlaylist?.id
+                      ? 'Leave'
+                      : 'Cancel'}
+                  </SwKey>
+                </div>
+              </div>
+
+              {pendingNewPlaylist && pendingNewPlaylist.id === activePlaylist?.id && (
+                <div className="border-b border-[var(--hairline)] bg-[rgba(var(--signal-rgb),0.08)] px-3 py-1.5 font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                  Select tracks already stored in the Player to populate{' '}
+                  <span className="text-[var(--ink)] font-medium">"{activePlaylist.name}"</span>.
+                  Leaving without adding any tracks automatically removes this empty playlist.
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-2.5 sm:p-3">
+                {filteredPickerTracks.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center text-sm text-[var(--ink-muted)]">
+                    <KubaiIcons.Playlist size={28} className="text-[var(--ink-muted)]" />
+                    <p>
+                      {allPlayerTracks.length === 0
+                        ? 'No tracks are currently stored in the Player. Import audio files first.'
+                        : `No player tracks match "${trackPickerQuery}".`}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {filteredPickerTracks.map((trk) => {
+                      const alreadyAdded = activeTrackIdSet.has(trk.id);
+                      const isPicked = trackPickerSelectedIds.includes(trk.id);
+                      return (
+                        <div
+                          key={trk.id}
+                          data-testid="playlist-picker-track-row"
+                          data-track-id={trk.id}
+                          data-selected={isPicked ? 'true' : 'false'}
+                          onClick={() => handleTogglePickerTrack(trk.id)}
+                          className={`flex items-center gap-3 border px-3 py-2 transition-colors select-none ${
+                            alreadyAdded
+                              ? 'border-[var(--hairline)] bg-[var(--well-bg)]/50 opacity-55 cursor-default'
+                              : isPicked
+                                ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] cursor-pointer'
+                                : 'border-[var(--hairline)] bg-[var(--well-bg)] hover:border-[var(--hairline-strong)] cursor-pointer'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid="playlist-picker-checkbox"
+                            checked={alreadyAdded || isPicked}
+                            disabled={alreadyAdded}
+                            onChange={() => {}}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleTogglePickerTrack(trk.id);
+                            }}
+                            aria-label={`Select ${trk.title} by ${trk.artist}`}
+                            className="h-4 w-4 shrink-0 accent-[var(--signal)] cursor-pointer"
+                          />
+                          {trk.coverUrl ? (
+                            <img
+                              src={trk.coverUrl}
+                              alt=""
+                              className="h-9 w-9 shrink-0 border border-[var(--hairline)] object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center border border-[var(--hairline)] bg-[var(--panel-bg)] text-[var(--ink-muted)]">
+                              <KubaiIcons.Playlist size={15} />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-medium text-[var(--ink)]">
+                              {trk.title}
+                            </div>
+                            <div className="truncate text-xs text-[var(--ink-muted)]">
+                              {trk.artist} · {trk.album}
+                            </div>
+                          </div>
+                          <div className="hidden sm:flex items-center gap-2 font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                            <span>{trk.bpm} BPM</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatAudioQuality(trk).compact}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatDuration(trk.duration)}</span>
+                          </div>
+                          {alreadyAdded && (
+                            <span className="border border-[var(--hairline)] px-1.5 py-0.5 font-mono-tabular text-[10px] text-[var(--ink-muted)]">
+                              IN LIST
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+          <>
           {/* Trash Activation & Drag-to-Trash Toolbar (Selection controls only appear when Trash is activated) */}
           {tracks.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.65)] px-3 py-2">
@@ -661,9 +971,22 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                     )}
                   </>
                 ) : (
-                  <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-                    Tap track to play / stop · Press Trash to select
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                      Tap track to play / stop · Press Trash to select
+                    </span>
+                    {!isLovedActive && (
+                      <button
+                        type="button"
+                        data-testid="playlist-add-from-player-btn"
+                        onClick={openPlayerTrackPicker}
+                        className="inline-flex items-center gap-1 border border-[var(--hairline-strong)] bg-[var(--well-bg)] px-2 py-0.5 font-mono-tabular text-[11px] text-[var(--ink)] hover:border-[var(--signal)] hover:text-[var(--signal)] cursor-pointer"
+                      >
+                        <KubaiIcons.Plus size={12} />
+                        <span>Add from Player</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -711,7 +1034,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
 
           <div ref={trackListScrollRef} className="flex-1 overflow-y-auto p-2.5 sm:p-3">
             {tracks.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center text-sm text-[var(--ink-muted)]">
+              <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-sm text-[var(--ink-muted)]">
                 {isLovedActive ? (
                   <>
                     <KubaiIcons.Heart size={30} className="text-[var(--signal)]" />
@@ -723,7 +1046,16 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                 ) : (
                   <>
                     <KubaiIcons.Playlist size={30} className="text-[var(--ink-muted)]" />
-                    <p>This playlist has no tracks yet. Drop audio files anywhere or import folders.</p>
+                    <p>This playlist has no tracks yet. Add tracks from the Player or drop audio files.</p>
+                    <SwKey
+                      size="sm"
+                      variant="primary"
+                      data-testid="playlist-empty-add-from-player-btn"
+                      onClick={openPlayerTrackPicker}
+                    >
+                      <KubaiIcons.Plus size={14} />
+                      <span>Select Tracks from Player</span>
+                    </SwKey>
                   </>
                 )}
               </div>
@@ -1121,6 +1453,8 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
               </div>
             )}
           </div>
+          </>
+          )}
         </SwFrame>
       </div>
     </div>
