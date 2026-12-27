@@ -35,8 +35,16 @@ import {
   getCachedCover,
   NEUTRAL_COVER_DATA_URI,
   resolveTrackMetadataAndCover,
+  resolveTrackMetadataAndCoverFromBytes,
   setCachedCover,
 } from './coverArt';
+import {
+  buildAndroidDefaultDrives,
+  buildAndroidDefaultFolders,
+  DEFAULT_ANDROID_DOWNLOAD_PATH,
+  isAndroidRuntime,
+  mapTrackPathsForAndroid,
+} from './localFsBridge';
 import { decryptLovedTracksVault, encryptLovedTracksVault } from './pqCrypto';
 import {
   balanceStationsByCountry,
@@ -911,10 +919,88 @@ test('resolveTrackMetadataAndCover extracts embedded art, caches covers, searche
   clearCoverCache();
 });
 
+test('Android File System Explorer replaces C:\\ and D:\\ drives with default Download folder path', () => {
+  assert.equal(isAndroidRuntime('Mozilla/5.0 (Linux; Android 14; Pixel 8)', 'localhost', undefined), true);
+  assert.equal(isAndroidRuntime('Mozilla/5.0 (X11; Linux x86_64)', 'appassets.androidplatform.net', undefined), true);
+  assert.equal(isAndroidRuntime('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'localhost', undefined), false);
 
+  const drives = buildAndroidDefaultDrives();
+  assert.equal(drives.length, 1);
+  assert.equal(drives[0].path, DEFAULT_ANDROID_DOWNLOAD_PATH);
+  assert.equal(drives[0].label, DEFAULT_ANDROID_DOWNLOAD_PATH);
+  assert.ok(!drives.some((d) => /C:|D:/i.test(d.label) || /C:|D:/i.test(d.path)));
 
+  const folders = buildAndroidDefaultFolders(DEFAULT_ANDROID_DOWNLOAD_PATH, ['trk-01', 'trk-02']);
+  assert.equal(folders.length, 1);
+  assert.equal(folders[0].path, DEFAULT_ANDROID_DOWNLOAD_PATH);
+  assert.equal(folders[0].name, 'Download');
 
+  const remapped = mapTrackPathsForAndroid(INITIAL_TRACKS, DEFAULT_ANDROID_DOWNLOAD_PATH);
+  assert.ok(remapped.every((t) => t.filePath.startsWith(`${DEFAULT_ANDROID_DOWNLOAD_PATH}/`)));
+  assert.ok(remapped.every((t) => !/^[CD]:/i.test(t.filePath)));
+});
 
+test('resolveTrackMetadataAndCoverFromBytes extracts metadata and embedded artwork from fetched audio byte buffers', async () => {
+  clearCoverCache();
+  const encodeTextFrame = (id: string, text: string): number[] => {
+    const payload = [0x03, ...Array.from(new TextEncoder().encode(text))];
+    const len = payload.length;
+    return [
+      ...Array.from(id).map((c) => c.charCodeAt(0)),
+      (len >> 24) & 0xff,
+      (len >> 16) & 0xff,
+      (len >> 8) & 0xff,
+      len & 0xff,
+      0x00,
+      0x00,
+      ...payload,
+    ];
+  };
+  const mime = Array.from('image/png').map((c) => c.charCodeAt(0));
+  const fakePng = new Array(80).fill(0x55);
+  fakePng[0] = 0x89;
+  fakePng[1] = 0x50;
+  fakePng[2] = 0x4e;
+  fakePng[3] = 0x47;
+  const apicBody = [0x00, ...mime, 0x00, 0x03, 0x00, ...fakePng];
+  const apicFrame = [
+    0x41, 0x50, 0x49, 0x43,
+    (apicBody.length >> 24) & 0xff,
+    (apicBody.length >> 16) & 0xff,
+    (apicBody.length >> 8) & 0xff,
+    apicBody.length & 0xff,
+    0x00,
+    0x00,
+    ...apicBody,
+  ];
+  const frames = [
+    ...encodeTextFrame('TIT2', 'Explorer Stream Song'),
+    ...encodeTextFrame('TPE1', 'Alpine Quartet'),
+    ...encodeTextFrame('TALB', 'High Altitude'),
+    ...apicFrame,
+  ];
+  const tagSize = frames.length;
+  const bytes = new Uint8Array([
+    0x49, 0x44, 0x33, 0x03, 0x00, 0x00,
+    (tagSize >> 21) & 0x7f,
+    (tagSize >> 14) & 0x7f,
+    (tagSize >> 7) & 0x7f,
+    tagSize & 0x7f,
+    ...frames,
+  ]);
 
-
+  const res = await resolveTrackMetadataAndCoverFromBytes(
+    bytes,
+    'explorer_stream.mp3',
+    'Explorer Fallback',
+    undefined,
+    { onlineLookupFn: async () => null }
+  );
+  assert.equal(res.coverSource, 'embedded');
+  assert.ok(res.coverUrl.startsWith('data:image/png;base64,'));
+  assert.equal(res.metadata.title, 'Explorer Stream Song');
+  assert.equal(res.metadata.artist, 'Alpine Quartet');
+  assert.equal(res.metadata.album, 'High Altitude');
+  clearCoverCache();
+});
 

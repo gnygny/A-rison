@@ -60,7 +60,7 @@ jobs:
           if (Test-Path .wix-tools) { Remove-Item -Recurse -Force .wix-tools }
           dotnet tool install wix --version 5.0.2 --tool-path .wix-tools
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\.wix-tools\wix.exe build wix/aerison.wxs -arch x64 -d ExePath=target/x86_64-pc-windows-msvc/release/aerison.exe -o ../aerison-windows-x64-setup.msi
+          & .\.wix-tools\wix.exe build wix/aerison.wxs -arch x64 -d ExePath=target/x86_64-pc-windows-msvc/release/aerison.exe -d IconPath=assets/aerison.ico -o ../aerison-windows-x64-setup.msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows Portable Artifact

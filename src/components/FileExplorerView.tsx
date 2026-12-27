@@ -17,6 +17,10 @@ interface FileExplorerViewProps {
   tracksById: Record<string, Track>;
   activePlaylistName: string;
   isImporting: boolean;
+  isAndroidApp?: boolean;
+  isMobileNavMode?: boolean;
+  mobileContextMenuOpen?: boolean;
+  mobileMainMenuOpen?: boolean;
   onImportRealFiles: (
     files: FileList | File[],
     folderLabel?: string,
@@ -43,6 +47,10 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
   tracksById,
   activePlaylistName,
   isImporting,
+  isAndroidApp = false,
+  isMobileNavMode = false,
+  mobileContextMenuOpen = false,
+  mobileMainMenuOpen = false,
   onImportRealFiles,
   onImportTrackReferences,
   onImportTrackIdsToPlaylist,
@@ -52,10 +60,15 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const initialFolderId = useMemo(() => {
+    const flat = flattenFolders(folders);
+    return flat.find((f) => f.id === 'dir-flac')?.id ?? flat[0]?.id ?? 'dir-flac';
+  }, [folders]);
+
   const [activeDriveId, setActiveDriveId] = useState<string>(() => drives[0]?.id ?? 'drive-c');
   const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(true);
-  const [selectedFolderIds, setSelectedFolderIds] = useState<string[]>(['dir-flac']);
-  const [focusedFolderId, setFocusedFolderId] = useState<string>('dir-flac');
+  const [selectedFolderIds, setSelectedFolderIds] = useState<string[]>(() => [initialFolderId]);
+  const [focusedFolderId, setFocusedFolderId] = useState<string>(() => initialFolderId);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [importFeedback, setImportFeedback] = useState<string>('');
   const [localBusyLabel, setLocalBusyLabel] = useState<string>('');
@@ -491,7 +504,7 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
   const busyText = localBusyLabel || (isImporting ? 'Importing audio...' : '');
 
   return (
-    <div className="flex h-full min-h-0 flex-row gap-3 p-3 sm:p-5">
+    <div className="relative flex h-full min-h-0 flex-row gap-3 p-3 sm:p-5">
       {/* Hidden native inputs for OS folder & file import (strictly FLAC, OGG, MP3, WAV) */}
       <input
         ref={dirInputRef}
@@ -511,8 +524,28 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
         className="hidden"
       />
 
-      {/* Contextual Vertical Icon Command Menu */}
-      <SwFrame className="flex w-[54px] shrink-0 flex-col items-center gap-1.5 py-2.5 px-1.5">
+      {/* Contextual Vertical Icon Command Menu (Hidden on Android until 1st left-swipe) */}
+      <div
+        data-testid="explorer-vertical-menu"
+        data-menu-visible={!isMobileNavMode || mobileContextMenuOpen ? 'true' : 'false'}
+        aria-hidden={isMobileNavMode && !mobileContextMenuOpen}
+        className={
+          isMobileNavMode
+            ? `absolute inset-y-3 z-40 flex transition-all duration-200 ease-out ${
+                mobileContextMenuOpen
+                  ? mobileMainMenuOpen
+                    ? 'left-[68px] translate-x-0 opacity-100'
+                    : 'left-2 translate-x-0 opacity-100'
+                  : 'left-2 -translate-x-[130%] opacity-0 pointer-events-none'
+              }`
+            : 'flex shrink-0'
+        }
+      >
+        <SwFrame
+          className={`flex w-[54px] shrink-0 flex-col items-center gap-1.5 py-2.5 px-1.5 ${
+            isMobileNavMode ? 'bg-[var(--panel-bg)] shadow-[12px_0_32px_rgba(0,0,0,0.72)]' : ''
+          }`}
+        >
         <SwKey
           size="icon"
           aria-label="Browse local folder to import"
@@ -569,12 +602,13 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
           <KubaiIcons.Import size={19} />
         </SwKey>
       </SwFrame>
+      </div>
 
       {/* Main Split Explorer Surface */}
       <div className="grid min-w-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[310px_1fr] overflow-hidden">
-        {/* Drives + Directory Tree */}
+        {/* Drives (Desktop) or Default Download Folder Path (Android) + Directory Tree */}
         <SwFrame
-          label="DRIVES & DIRECTORIES"
+          label={isAndroidApp ? 'DOWNLOAD FOLDER & DIRECTORIES' : 'DRIVES & DIRECTORIES'}
           rightSlot={
             <span className="font-mono-tabular text-[11px] text-[var(--signal)]">
               {isNativeDrive ? `${selectedNativePaths.length} SEL` : `${selectedFolderIds.length} SEL`}
@@ -582,21 +616,21 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
           }
           className="flex min-h-0 flex-col overflow-hidden"
         >
-          {/* Drives Selector Strip */}
+          {/* Drives / Android Download Path Strip */}
           <div
             data-testid="explorer-drives-bar"
             className="border-b border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.72)] p-2.5"
           >
             <div className="mb-1.5 flex items-center justify-between">
               <span className="font-mono-tabular text-[10px] uppercase tracking-[0.12em] text-[var(--ink-muted)]">
-                DRIVES ({drives.length})
+                {isAndroidApp ? 'DEFAULT DOWNLOAD PATH' : `DRIVES (${drives.length})`}
               </span>
               <button
                 type="button"
                 onClick={() => void handleBrowseRealFolder()}
                 className="font-mono-tabular text-[10px] text-[var(--signal)] hover:underline cursor-pointer"
               >
-                + Mount OS Folder
+                {isAndroidApp ? '+ Browse Folder' : '+ Mount OS Folder'}
               </button>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -612,13 +646,21 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
                       setActiveDriveId(drv.id);
                     }}
                     className={`inline-flex items-center gap-1.5 border px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                      isAndroidApp ? 'w-full justify-start font-mono-tabular text-[11px]' : ''
+                    } ${
                       isActive
                         ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.16)] text-[var(--signal)]'
                         : 'border-[var(--hairline)] bg-[var(--well-bg)] text-[var(--ink-muted)] hover:border-[var(--hairline-strong)] hover:text-[var(--ink)]'
                     }`}
                   >
-                    <KubaiIcons.HardDrive size={14} />
-                    <span className="truncate max-w-[140px]">{drv.label}</span>
+                    {isAndroidApp ? (
+                      <KubaiIcons.FolderOpen size={14} className="shrink-0" />
+                    ) : (
+                      <KubaiIcons.HardDrive size={14} className="shrink-0" />
+                    )}
+                    <span className={isAndroidApp ? 'truncate' : 'truncate max-w-[140px]'}>
+                      {drv.label}
+                    </span>
                   </button>
                 );
               })}
@@ -831,43 +873,65 @@ export const FileExplorerView: React.FC<FileExplorerViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {focusedTracks.map((trk) => (
-                    <tr
-                      key={trk.id}
-                      onDoubleClick={() => onPlayTrack(trk)}
-                      className="border-b border-[var(--hairline)] hover:bg-[rgba(var(--panel-rgb),0.6)] transition-colors"
-                    >
-                      <td className="py-2.5 pl-3.5 pr-2">
-                        <button
-                          type="button"
-                          onClick={() => onPlayTrack(trk)}
-                          className="flex items-center gap-2.5 text-left cursor-pointer"
-                        >
-                          <KubaiIcons.Play size={14} className="text-[var(--signal)] shrink-0" />
-                          <div className="min-w-0">
-                            <div className="text-sm font-medium text-[var(--ink)] truncate">
-                              {trk.title}
+                  {focusedTracks.map((rawTrk) => {
+                    const trk = tracksById[rawTrk.id] ? { ...rawTrk, ...tracksById[rawTrk.id] } : rawTrk;
+                    return (
+                      <tr
+                        key={trk.id}
+                        data-testid="explorer-file-row"
+                        data-track-id={trk.id}
+                        onClick={() => onPlayTrack(trk)}
+                        className="border-b border-[var(--hairline)] hover:bg-[rgba(var(--panel-rgb),0.6)] transition-colors cursor-pointer"
+                      >
+                        <td className="py-2.5 pl-3.5 pr-2">
+                          <button
+                            type="button"
+                            data-testid="explorer-file-play-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPlayTrack(trk);
+                            }}
+                            className="flex w-full items-center gap-2.5 text-left cursor-pointer"
+                          >
+                            <div className="relative h-8 w-8 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">
+                              {trk.coverUrl ? (
+                                <img
+                                  src={trk.coverUrl}
+                                  alt={trk.title}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center text-[var(--signal)]">
+                                  <KubaiIcons.Play size={13} />
+                                </div>
+                              )}
                             </div>
-                            <div className="text-xs text-[var(--ink-muted)] truncate">
-                              {trk.artist} · {trk.filePath}
+                            <div className="min-w-0">
+                              <div className="text-sm font-medium text-[var(--ink)] truncate">
+                                {trk.title}
+                              </div>
+                              <div className="text-xs text-[var(--ink-muted)] truncate">
+                                {trk.artist} · {trk.filePath}
+                              </div>
                             </div>
-                          </div>
-                        </button>
-                      </td>
-                      <td className="hidden sm:table-cell py-2.5 px-2 font-mono-tabular text-xs text-[var(--ink)] whitespace-nowrap">
-                        {trk.format} · {trk.bitrateKbps} kbps
-                      </td>
-                      <td className="hidden md:table-cell py-2.5 px-2 text-xs text-[var(--ink-muted)]">
-                        {trk.style}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono-tabular text-xs text-[var(--ink)]">
-                        {trk.bpm}
-                      </td>
-                      <td className="py-2.5 pl-2 pr-3.5 text-right font-mono-tabular text-xs text-[var(--ink-muted)]">
-                        {formatDuration(trk.duration)}
-                      </td>
-                    </tr>
-                  ))}
+                          </button>
+                        </td>
+                        <td className="hidden sm:table-cell py-2.5 px-2 font-mono-tabular text-xs text-[var(--ink)] whitespace-nowrap">
+                          {trk.format} · {trk.bitrateKbps} kbps
+                        </td>
+                        <td className="hidden md:table-cell py-2.5 px-2 text-xs text-[var(--ink-muted)]">
+                          {trk.style}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono-tabular text-xs text-[var(--ink)]">
+                          {trk.bpm}
+                        </td>
+                        <td className="py-2.5 pl-2 pr-3.5 text-right font-mono-tabular text-xs text-[var(--ink-muted)]">
+                          {formatDuration(trk.duration)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}

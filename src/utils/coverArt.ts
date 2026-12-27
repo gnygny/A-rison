@@ -789,15 +789,12 @@ export async function fetchCoverArtOnline(
 }
 
 /**
- * Complete ingestion pipeline for newly added tracks:
- * 1. Analyses embedded metadata (ID3v2, FLAC/OGG Vorbis comments, WAV RIFF INFO, filename).
- * 2. Grabs embedded cover art from the file and caches it.
- * 3. Checks the cover cache before making network requests.
- * 4. Searches the internet when no embedded/cached cover is available and caches the result.
- * 5. Falls back to the neutral minimalist picture (`NEUTRAL_COVER_DATA_URI`) if no cover is found.
+ * Complete ingestion pipeline operating on raw header bytes (works for browser File slices,
+ * FileSystemFileHandle files, and native Rust /api/fs/stream Range byte chunks).
  */
-export async function resolveTrackMetadataAndCover(
-  file: File,
+export async function resolveTrackMetadataAndCoverFromBytes(
+  bytes: Uint8Array | null,
+  fileName: string,
   fallbackTitle: string,
   fallbackArtist?: string,
   options?: { allowOnlineSearch?: boolean; onlineLookupFn?: typeof fetchCoverArtOnline }
@@ -805,17 +802,16 @@ export async function resolveTrackMetadataAndCover(
   const allowOnline = options?.allowOnlineSearch ?? true;
   const lookupOnline = options?.onlineLookupFn ?? fetchCoverArtOnline;
 
-  let metadata: AnalyzedAudioMetadata = parseFilenameMetadata(file.name);
+  let metadata: AnalyzedAudioMetadata = parseFilenameMetadata(fileName);
   let embedded: ExtractedPicture | null = null;
 
-  try {
-    // Read up to first 2MB where ID3/FLAC/OGG metadata and cover blocks live
-    const slice = file.slice(0, Math.min(file.size, 2 * 1024 * 1024));
-    const buf = new Uint8Array(await slice.arrayBuffer());
-    metadata = analyzeAudioMetadata(buf, file.name);
-    embedded = extractEmbeddedCoverBytes(buf);
-  } catch {
-    // ignore read error
+  if (bytes && bytes.length > 0) {
+    try {
+      metadata = analyzeAudioMetadata(bytes, fileName);
+      embedded = extractEmbeddedCoverBytes(bytes);
+    } catch {
+      // ignore binary parse error
+    }
   }
 
   const effectiveTitle = metadata.title || fallbackTitle;
@@ -855,6 +851,70 @@ export async function resolveTrackMetadataAndCover(
     coverUrl: NEUTRAL_COVER_DATA_URI,
     coverSource: 'neutral',
   };
+}
+
+/**
+ * Fetches up to the first 2MB of a stream/blob URL (using HTTP Range when supported)
+ * and extracts embedded metadata & cover art.
+ */
+export async function resolveTrackMetadataAndCoverFromUrl(
+  url: string,
+  fileName: string,
+  fallbackTitle: string,
+  fallbackArtist?: string,
+  options?: { allowOnlineSearch?: boolean; onlineLookupFn?: typeof fetchCoverArtOnline }
+): Promise<ResolvedTrackMedia> {
+  let headerBytes: Uint8Array | null = null;
+  try {
+    const res = await fetch(url, {
+      headers: url.startsWith('blob:') ? undefined : { Range: 'bytes=0-2097151' },
+      cache: 'no-store',
+    });
+    if (res.ok || res.status === 206) {
+      const buf = await res.arrayBuffer();
+      headerBytes = new Uint8Array(buf.slice(0, 2 * 1024 * 1024));
+    }
+  } catch {
+    // ignore fetch error; still fall back to filename + cache + online/neutral
+  }
+  return resolveTrackMetadataAndCoverFromBytes(
+    headerBytes,
+    fileName,
+    fallbackTitle,
+    fallbackArtist,
+    options
+  );
+}
+
+/**
+ * Complete ingestion pipeline for newly added tracks:
+ * 1. Analyses embedded metadata (ID3v2, FLAC/OGG Vorbis comments, WAV RIFF INFO, filename).
+ * 2. Grabs embedded cover art from the file and caches it.
+ * 3. Checks the cover cache before making network requests.
+ * 4. Searches the internet when no embedded/cached cover is available and caches the result.
+ * 5. Falls back to the neutral minimalist picture (`NEUTRAL_COVER_DATA_URI`) if no cover is found.
+ */
+export async function resolveTrackMetadataAndCover(
+  file: File,
+  fallbackTitle: string,
+  fallbackArtist?: string,
+  options?: { allowOnlineSearch?: boolean; onlineLookupFn?: typeof fetchCoverArtOnline }
+): Promise<ResolvedTrackMedia> {
+  let buf: Uint8Array | null = null;
+  try {
+    // Read up to first 2MB where ID3/FLAC/OGG metadata and cover blocks live
+    const slice = file.slice(0, Math.min(file.size, 2 * 1024 * 1024));
+    buf = new Uint8Array(await slice.arrayBuffer());
+  } catch {
+    // ignore read error
+  }
+  return resolveTrackMetadataAndCoverFromBytes(
+    buf,
+    file.name,
+    fallbackTitle,
+    fallbackArtist,
+    options
+  );
 }
 
 /**

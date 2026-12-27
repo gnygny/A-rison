@@ -11,6 +11,7 @@ import type {
 import { formatAudioQuality, formatDuration, sortAndFilterTracks } from '../utils/audioLogic';
 import { SwFrame, SwKey, SwKnob, SwToggle } from './InstrumentKit';
 import { KubaiIcons } from './KubaiIcons';
+import { SwipeToDeleteRow, TRASH_VANISH_DURATION_MS } from './SwipeDeleteItem';
 
 interface PlayerStageViewProps {
   currentTrack: Track | null;
@@ -30,7 +31,6 @@ interface PlayerStageViewProps {
   deckTelemetry: DeckTelemetry;
   statusNote: string;
   windowSize: WindowSizeMode;
-  isFetchingCover?: boolean;
   getFrequencyData: (buf: Uint8Array<ArrayBuffer>) => void;
   onTogglePlay: () => void;
   onStop: () => void;
@@ -46,10 +46,10 @@ interface PlayerStageViewProps {
   onAutoDjChange: (next: AutoDjConfig) => void;
   onInstantBlendNext: () => void;
   onOpenFilesDialog: () => void;
-  onFetchCoverOnline: (track: Track) => void;
   queueTracks: Track[];
   onPlayTrack: (track: Track) => void;
   onRemoveTracksFromPlayer: (trackIds: string[]) => void;
+  swipeToDeleteEnabled?: boolean;
 }
 
 const CURVE_OPTIONS: { id: CrossfadeCurve; label: string }[] = [
@@ -84,7 +84,6 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
   deckTelemetry,
   statusNote,
   windowSize,
-  isFetchingCover = false,
   getFrequencyData,
   onTogglePlay,
   onStop,
@@ -100,21 +99,31 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
   onAutoDjChange,
   onInstantBlendNext,
   onOpenFilesDialog,
-  onFetchCoverOnline,
   queueTracks,
   onPlayTrack,
   onRemoveTracksFromPlayer,
+  swipeToDeleteEnabled = false,
 }) => {
   const [playerSearch, setPlayerSearch] = useState('');
   const [sortBy, setSortBy] = useState<PlayerSortBy>('default');
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
+  const [deletingTrackIds, setDeletingTrackIds] = useState<string[]>([]);
   const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [draggingTrackIds, setDraggingTrackIds] = useState<string[]>([]);
   const [isTrashOver, setIsTrashOver] = useState(false);
+  const stageScrollRef = useRef<HTMLDivElement | null>(null);
+  const deleteTimersRef = useRef<number[]>([]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const progressRef = useRef({ currentTime, duration, isPlaying, isRadio: Boolean(currentRadio) });
   progressRef.current = { currentTime, duration, isPlaying, isRadio: Boolean(currentRadio) };
+
+  useEffect(() => {
+    return () => {
+      deleteTimersRef.current.forEach((id) => window.clearTimeout(id));
+      deleteTimersRef.current = [];
+    };
+  }, []);
 
   const visibleTracks = useMemo(
     () => sortAndFilterTracks(queueTracks, playerSearch, sortBy),
@@ -153,10 +162,38 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
     }
   };
 
+  const animateAndRemoveTracks = (ids: string[], exitSelAfter = false) => {
+    const unique = Array.from(new Set(ids)).filter(
+      (id) => Boolean(id) && !deletingTrackIds.includes(id)
+    );
+    if (unique.length === 0) return;
+
+    const removeSet = new Set(unique);
+    setDeletingTrackIds((prev) => Array.from(new Set([...prev, ...unique])));
+    setSelectedTrackIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    if (exitSelAfter) {
+      exitSelectionMode();
+    }
+
+    const timerId = window.setTimeout(() => {
+      deleteTimersRef.current = deleteTimersRef.current.filter((t) => t !== timerId);
+      const savedScrollTop = stageScrollRef.current?.scrollTop ?? null;
+      onRemoveTracksFromPlayer(unique);
+      setDeletingTrackIds((prev) => prev.filter((id) => !removeSet.has(id)));
+      if (savedScrollTop !== null) {
+        window.requestAnimationFrame(() => {
+          if (stageScrollRef.current) {
+            stageScrollRef.current.scrollTop = savedScrollTop;
+          }
+        });
+      }
+    }, TRASH_VANISH_DURATION_MS);
+    deleteTimersRef.current.push(timerId);
+  };
+
   const handleDeleteSelected = () => {
     if (selectedTrackIds.length === 0) return;
-    onRemoveTracksFromPlayer(selectedTrackIds);
-    exitSelectionMode();
+    animateAndRemoveTracks(selectedTrackIds, true);
   };
 
   const handleTrashButtonClick = () => {
@@ -191,8 +228,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
       }
     }
     if (idsToRemove.length > 0) {
-      onRemoveTracksFromPlayer(idsToRemove);
-      setSelectedTrackIds((prev) => prev.filter((id) => !idsToRemove.includes(id)));
+      animateAndRemoveTracks(idsToRemove, false);
     }
     setDraggingTrackIds([]);
   };
@@ -325,7 +361,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
   const isCompact = windowSize === 'compact';
 
   return (
-    <div className="flex h-full flex-col gap-3 overflow-y-auto p-3 sm:p-5">
+    <div ref={stageScrollRef} className="flex h-full flex-col gap-3 overflow-y-auto p-3 sm:p-5">
       {/* Primary Stage Deck */}
       <SwFrame
         label={currentRadio ? 'LIVE BROADCAST RECEIVER' : `MASTER DECK ${deckTelemetry.activeDeck}`}
@@ -374,34 +410,6 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                 <span className="text-[11px] text-[var(--ink-muted)]">
                   {currentRadio ? currentRadio.protocol : 'FLAC · OGG · MP3 · WAV'}
                 </span>
-              </div>
-            )}
-
-            {/* Cover Source Footer + Online Lookup Trigger */}
-            {currentTrack && !currentRadio && (
-              <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-[rgba(var(--well-rgb),0.84)] px-2 py-1 backdrop-blur-xs">
-                <span className="font-mono-tabular text-[10px] uppercase tracking-wider text-[var(--ink-muted)]">
-                  {currentTrack.coverSource === 'embedded'
-                    ? 'FILE COVER'
-                    : currentTrack.coverSource === 'internet'
-                      ? 'WEB COVER'
-                      : currentTrack.coverSource === 'cached'
-                        ? 'CACHED ART'
-                        : currentTrack.coverSource === 'neutral'
-                          ? 'NEUTRAL ART'
-                          : 'STUDIO ART'}
-                </span>
-                <button
-                  type="button"
-                  disabled={isFetchingCover}
-                  onClick={() => onFetchCoverOnline(currentTrack)}
-                  aria-label="Search cover art online"
-                  title="Find cover art on the internet"
-                  className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[var(--signal)] hover:underline disabled:opacity-50 cursor-pointer"
-                >
-                  <KubaiIcons.Search size={11} />
-                  <span>{isFetchingCover ? 'Searching' : 'Find Cover'}</span>
-                </button>
               </div>
             )}
           </div>
@@ -776,7 +784,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                     ? selectedTrackIds.length > 0
                       ? `Trash (${selectedTrackIds.length})`
                       : 'Select to Trash'
-                    : 'Trash · Player only'}
+                    : 'Trash'}
               </span>
             </button>
 
@@ -813,115 +821,141 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-            {visibleTracks.slice(0, 24).map((trk, idx) => {
+            {visibleTracks.map((trk, idx) => {
               const isActive = currentTrack?.id === trk.id && !currentRadio;
+              const isDeleting = deletingTrackIds.includes(trk.id);
               const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
               const isLoved = lovedTrackIds.includes(trk.id);
               const bpmDelta = currentTrack ? trk.bpm - currentTrack.bpm : 0;
               return (
-                <div
+                <SwipeToDeleteRow
                   key={`${trk.id}-${idx}`}
-                  data-testid="player-track-card"
-                  draggable
-                  onDragStart={(e) => {
-                    const ids = isSelected ? selectedTrackIds : [trk.id];
-                    setDraggingTrackIds(ids);
-                    e.dataTransfer.effectAllowed = 'move';
-                    try {
-                      e.dataTransfer.setData('application/x-aerison-track-ids', JSON.stringify(ids));
-                    } catch {
-                      // ignore dataTransfer restrictions
-                    }
-                  }}
-                  onDragEnd={() => {
-                    setDraggingTrackIds([]);
-                    setIsTrashOver(false);
-                  }}
-                  className={`flex select-none items-center gap-2 border p-2 transition-colors ${
-                    isSelected
-                      ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
-                      : isActive
-                        ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.1)]'
-                        : 'border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.6)] hover:border-[var(--hairline-strong)]'
-                  }`}
+                  enabled={swipeToDeleteEnabled}
+                  isDeleting={isDeleting}
+                  deleteAriaLabel={`Remove ${trk.title} from player`}
+                  testId="player-track-swipe-row"
+                  beamTestId="player-delete-glow-beam"
+                  onRequestDelete={() => animateAndRemoveTracks([trk.id], false)}
                 >
-                  {selectionMode && (
-                    <input
-                      type="checkbox"
-                      data-testid="player-track-checkbox"
-                      checked={isSelected}
-                      onChange={() => {}}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleTrackSelection(trk.id, idx, e.shiftKey);
-                      }}
-                      aria-label={`Select ${trk.title} for removal`}
-                      className="h-3.5 w-3.5 shrink-0 accent-[var(--signal)] cursor-pointer"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      if (selectionMode) {
-                        toggleTrackSelection(trk.id, idx, e.shiftKey);
-                      } else {
-                        onPlayTrack(trk);
+                  <div
+                    data-testid="player-track-card"
+                    data-track-id={trk.id}
+                    data-deleting={isDeleting ? 'true' : 'false'}
+                    draggable={!isDeleting}
+                    onDragStart={(e) => {
+                      if (isDeleting) return;
+                      const ids = isSelected ? selectedTrackIds : [trk.id];
+                      setDraggingTrackIds(ids);
+                      e.dataTransfer.effectAllowed = 'move';
+                      try {
+                        e.dataTransfer.setData('application/x-aerison-track-ids', JSON.stringify(ids));
+                      } catch {
+                        // ignore dataTransfer restrictions
                       }
                     }}
-                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
-                  >
-                    <div className="h-10 w-10 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">
-                      {trk.coverUrl ? (
-                        <img
-                          src={trk.coverUrl}
-                          alt={trk.title}
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center text-[var(--ink-muted)]">
-                          <KubaiIcons.Deck size={16} />
-                        </div>
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className={`truncate text-xs font-medium ${
-                          isActive ? 'text-[var(--signal)]' : 'text-[var(--ink)]'
-                        }`}
-                      >
-                        {trk.title}
-                      </div>
-                      <div className="truncate text-[11px] text-[var(--ink-muted)]">
-                        {trk.artist} · {trk.album}
-                      </div>
-                      <div className="mt-0.5 flex items-center justify-between font-mono-tabular text-[10px] text-[var(--ink-muted)]">
-                        <span>
-                          {trk.bpm} BPM{' '}
-                          {!isActive && currentTrack
-                            ? `(${bpmDelta >= 0 ? `+${bpmDelta}` : bpmDelta})`
-                            : ''}
-                        </span>
-                        <span>
-                          {trk.format} · {trk.bitrateKbps}k
-                        </span>
-                      </div>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={isLoved ? `Unlove ${trk.title}` : `Love ${trk.title}`}
-                    title={isLoved ? 'Remove from Loved encrypted vault' : 'Love track'}
-                    onClick={() => onToggleLoveTrack(trk.id)}
-                    className={`inline-flex h-8 w-8 shrink-0 items-center justify-center border transition-colors cursor-pointer ${
-                      isLoved
-                        ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
-                        : 'border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)]'
+                    onDragEnd={() => {
+                      setDraggingTrackIds([]);
+                      setIsTrashOver(false);
+                    }}
+                    className={`flex select-none items-center gap-2 border p-2 transition-colors ${
+                      isDeleting
+                        ? 'border-[#E15554]/85 bg-[#E15554]/14'
+                        : isSelected
+                          ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
+                          : isActive
+                            ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.1)]'
+                            : 'border-[var(--hairline)] bg-[var(--well-bg)] hover:border-[var(--hairline-strong)]'
                     }`}
                   >
-                    {isLoved ? <KubaiIcons.HeartFilled size={14} /> : <KubaiIcons.Heart size={14} />}
-                  </button>
-                </div>
+                    {selectionMode && (
+                      <input
+                        type="checkbox"
+                        data-testid="player-track-checkbox"
+                        checked={isSelected}
+                        onChange={() => {}}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isDeleting) return;
+                          toggleTrackSelection(trk.id, idx, e.shiftKey);
+                        }}
+                        aria-label={`Select ${trk.title} for removal`}
+                        className="h-3.5 w-3.5 shrink-0 accent-[var(--signal)] cursor-pointer"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      data-testid="player-track-play-btn"
+                      aria-pressed={isActive && isPlaying}
+                      title={
+                        selectionMode
+                          ? `Select ${trk.title}`
+                          : isActive && isPlaying
+                            ? `Stop ${trk.title}`
+                            : `Play ${trk.title}`
+                      }
+                      onClick={(e) => {
+                        if (isDeleting) return;
+                        if (selectionMode) {
+                          toggleTrackSelection(trk.id, idx, e.shiftKey);
+                        } else {
+                          onPlayTrack(trk);
+                        }
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
+                    >
+                      <div className="h-10 w-10 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">
+                        {trk.coverUrl ? (
+                          <img
+                            src={trk.coverUrl}
+                            alt={trk.title}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-[var(--ink-muted)]">
+                            <KubaiIcons.Deck size={16} />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`truncate text-xs font-medium ${
+                            isActive ? 'text-[var(--signal)]' : 'text-[var(--ink)]'
+                          }`}
+                        >
+                          {trk.title}
+                        </div>
+                        <div className="truncate text-[11px] text-[var(--ink-muted)]">
+                          {trk.artist} · {trk.album}
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between font-mono-tabular text-[10px] text-[var(--ink-muted)]">
+                          <span>
+                            {trk.bpm} BPM{' '}
+                            {!isActive && currentTrack
+                              ? `(${bpmDelta >= 0 ? `+${bpmDelta}` : bpmDelta})`
+                              : ''}
+                          </span>
+                          <span>
+                            {trk.format} · {trk.bitrateKbps}k
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={isLoved ? `Unlove ${trk.title}` : `Love ${trk.title}`}
+                      title={isLoved ? 'Remove from Loved encrypted vault' : 'Love track'}
+                      onClick={() => onToggleLoveTrack(trk.id)}
+                      className={`inline-flex h-8 w-8 shrink-0 items-center justify-center border transition-colors cursor-pointer ${
+                        isLoved
+                          ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
+                          : 'border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)]'
+                      }`}
+                    >
+                      {isLoved ? <KubaiIcons.HeartFilled size={14} /> : <KubaiIcons.Heart size={14} />}
+                    </button>
+                  </div>
+                </SwipeToDeleteRow>
               );
             })}
           </div>

@@ -3,6 +3,7 @@ import type { Playlist, Track } from '../types/audio';
 import { formatAudioQuality, formatDuration } from '../utils/audioLogic';
 import { SwFrame, SwKey } from './InstrumentKit';
 import { KubaiIcons } from './KubaiIcons';
+import { SwipeToDeleteRow, TRASH_VANISH_DURATION_MS } from './SwipeDeleteItem';
 
 export const LOVED_PLAYLIST_ID = 'pl-loved-pq';
 
@@ -11,6 +12,8 @@ interface PlaylistViewProps {
   activePlaylistId: string;
   tracksById: Record<string, Track>;
   currentTrackId: string | null;
+  isPlaying: boolean;
+  isRadioActive: boolean;
   lovedTrackIds: string[];
   pqVaultUpdatedAt: string | null;
   onSelectPlaylist: (id: string) => void;
@@ -25,6 +28,10 @@ interface PlaylistViewProps {
   onExportPqVault: (passphrase?: string) => Promise<void>;
   onImportPqVault: (fileText: string, passphrase?: string) => Promise<string>;
   onPlayTrack: (track: Track) => void;
+  swipeToDeleteEnabled?: boolean;
+  isMobileNavMode?: boolean;
+  mobileContextMenuOpen?: boolean;
+  mobileMainMenuOpen?: boolean;
 }
 
 export const PlaylistView: React.FC<PlaylistViewProps> = ({
@@ -32,6 +39,8 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   activePlaylistId,
   tracksById,
   currentTrackId,
+  isPlaying,
+  isRadioActive,
   lovedTrackIds,
   pqVaultUpdatedAt,
   onSelectPlaylist,
@@ -46,6 +55,10 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   onExportPqVault,
   onImportPqVault,
   onPlayTrack,
+  swipeToDeleteEnabled = false,
+  isMobileNavMode = false,
+  mobileContextMenuOpen = false,
+  mobileMainMenuOpen = false,
 }) => {
   const [displayMode, setDisplayMode] = useState<'list' | 'covers'>('list');
   const [modalMode, setModalMode] = useState<'create' | 'rename' | null>(null);
@@ -55,6 +68,8 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
+  const [deletingTrackIds, setDeletingTrackIds] = useState<string[]>([]);
+  const [deletingPlaylistIds, setDeletingPlaylistIds] = useState<string[]>([]);
   const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [draggingTrackIds, setDraggingTrackIds] = useState<string[]>([]);
   const [isTrashOver, setIsTrashOver] = useState(false);
@@ -62,6 +77,15 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   const [vaultPassphrase, setVaultPassphrase] = useState('');
   const [vaultStatus, setVaultStatus] = useState('');
   const pqImportRef = useRef<HTMLInputElement | null>(null);
+  const trackListScrollRef = useRef<HTMLDivElement | null>(null);
+  const deleteTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      deleteTimersRef.current.forEach((id) => window.clearTimeout(id));
+      deleteTimersRef.current = [];
+    };
+  }, []);
 
   const lovedPlaylist: Playlist = useMemo(
     () => ({
@@ -148,14 +172,53 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
     }
   };
 
-  const removeIdsFromActivePlaylist = (idsToRemove: string[]) => {
+  const removeIdsFromActivePlaylist = (idsToRemove: string[], exitSelAfter = true) => {
     if (!activePlaylist || idsToRemove.length === 0) return;
-    if (idsToRemove.length === 1 && !isLovedActive) {
-      onRemoveTrackFromPlaylist(activePlaylist.id, idsToRemove[0]);
-    } else {
-      onRemoveTracksFromPlaylist(activePlaylist.id, idsToRemove);
+    const unique = Array.from(new Set(idsToRemove)).filter(
+      (id) => Boolean(id) && !deletingTrackIds.includes(id)
+    );
+    if (unique.length === 0) return;
+
+    const targetPlaylistId = activePlaylist.id;
+    const targetIsLoved = isLovedActive;
+    const removeSet = new Set(unique);
+
+    setDeletingTrackIds((prev) => Array.from(new Set([...prev, ...unique])));
+    setSelectedTrackIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    if (exitSelAfter) {
+      exitSelectionMode();
     }
-    exitSelectionMode();
+
+    const timerId = window.setTimeout(() => {
+      deleteTimersRef.current = deleteTimersRef.current.filter((t) => t !== timerId);
+      const savedScrollTop = trackListScrollRef.current?.scrollTop ?? null;
+      if (unique.length === 1 && !targetIsLoved) {
+        onRemoveTrackFromPlaylist(targetPlaylistId, unique[0]);
+      } else {
+        onRemoveTracksFromPlaylist(targetPlaylistId, unique);
+      }
+      setDeletingTrackIds((prev) => prev.filter((id) => !removeSet.has(id)));
+      if (savedScrollTop !== null) {
+        window.requestAnimationFrame(() => {
+          if (trackListScrollRef.current) {
+            trackListScrollRef.current.scrollTop = savedScrollTop;
+          }
+        });
+      }
+    }, TRASH_VANISH_DURATION_MS);
+    deleteTimersRef.current.push(timerId);
+  };
+
+  const animateAndDeletePlaylist = (playlistId: string) => {
+    if (playlistId === LOVED_PLAYLIST_ID || playlists.length <= 1) return;
+    if (deletingPlaylistIds.includes(playlistId)) return;
+    setDeletingPlaylistIds((prev) => [...prev, playlistId]);
+    const timerId = window.setTimeout(() => {
+      deleteTimersRef.current = deleteTimersRef.current.filter((t) => t !== timerId);
+      onDeletePlaylist(playlistId);
+      setDeletingPlaylistIds((prev) => prev.filter((id) => id !== playlistId));
+    }, TRASH_VANISH_DURATION_MS);
+    deleteTimersRef.current.push(timerId);
   };
 
   const handleActivateTrashMode = () => {
@@ -167,12 +230,12 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
         return;
       }
       if (!isLovedActive && playlists.length > 1 && activePlaylist) {
-        onDeletePlaylist(activePlaylist.id);
+        animateAndDeletePlaylist(activePlaylist.id);
       }
       return;
     }
     if (selectedTrackIds.length > 0) {
-      removeIdsFromActivePlaylist(selectedTrackIds);
+      removeIdsFromActivePlaylist(selectedTrackIds, true);
     } else {
       exitSelectionMode();
     }
@@ -272,7 +335,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
   const allSelected = tracks.length > 0 && selectedTrackIds.length === tracks.length;
 
   return (
-    <div className="flex h-full min-h-0 flex-row gap-3 p-3 sm:p-5">
+    <div className="relative flex h-full min-h-0 flex-row gap-3 p-3 sm:p-5">
       <input
         ref={pqImportRef}
         type="file"
@@ -281,8 +344,28 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
         className="hidden"
       />
 
-      {/* Vertical Contextual Icon Menu */}
-      <SwFrame className="flex w-[54px] shrink-0 flex-col items-center gap-1.5 py-2.5 px-1.5">
+      {/* Vertical Contextual Icon Menu (Hidden on Android until 1st left-swipe) */}
+      <div
+        data-testid="playlist-vertical-menu"
+        data-menu-visible={!isMobileNavMode || mobileContextMenuOpen ? 'true' : 'false'}
+        aria-hidden={isMobileNavMode && !mobileContextMenuOpen}
+        className={
+          isMobileNavMode
+            ? `absolute inset-y-3 z-40 flex transition-all duration-200 ease-out ${
+                mobileContextMenuOpen
+                  ? mobileMainMenuOpen
+                    ? 'left-[68px] translate-x-0 opacity-100'
+                    : 'left-2 translate-x-0 opacity-100'
+                  : 'left-2 -translate-x-[130%] opacity-0 pointer-events-none'
+              }`
+            : 'flex shrink-0'
+        }
+      >
+        <SwFrame
+          className={`flex w-[54px] shrink-0 flex-col items-center gap-1.5 py-2.5 px-1.5 ${
+            isMobileNavMode ? 'bg-[var(--panel-bg)] shadow-[12px_0_32px_rgba(0,0,0,0.72)]' : ''
+          }`}
+        >
         <SwKey
           size="icon"
           active={displayMode === 'covers'}
@@ -376,6 +459,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
           </SwKey>
         </div>
       </SwFrame>
+      </div>
 
       {/* Main Playlist Area */}
       <div className="flex min-w-0 flex-1 flex-col gap-3 overflow-hidden">
@@ -385,24 +469,41 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               {allPlaylists.map((pl) => {
                 const isLovedItem = pl.id === LOVED_PLAYLIST_ID;
+                const canDeletePlaylist = !isLovedItem && playlists.length > 1;
+                const isDeletingPlaylist = deletingPlaylistIds.includes(pl.id);
                 return (
-                  <SwKey
+                  <SwipeToDeleteRow
                     key={pl.id}
-                    size="sm"
-                    active={pl.id === activePlaylist?.id}
-                    led
-                    data-testid={isLovedItem ? 'playlist-tab-loved' : undefined}
-                    onClick={() => {
-                      onSelectPlaylist(pl.id);
-                      exitSelectionMode();
-                    }}
+                    compact
+                    enabled={swipeToDeleteEnabled && canDeletePlaylist}
+                    isDeleting={isDeletingPlaylist}
+                    deleteAriaLabel={`Delete playlist ${pl.name}`}
+                    testId="playlist-tab-swipe-row"
+                    beamTestId="playlist-delete-glow-beam"
+                    onRequestDelete={() => animateAndDeletePlaylist(pl.id)}
                   >
-                    {isLovedItem && <KubaiIcons.HeartFilled size={13} className="text-[var(--signal)]" />}
-                    <span>{pl.name}</span>
-                    <span className="font-mono-tabular text-[10px] text-[var(--ink-muted)]">
-                      {pl.trackIds.length}
-                    </span>
-                  </SwKey>
+                    <SwKey
+                      size="sm"
+                      active={pl.id === activePlaylist?.id}
+                      led
+                      data-testid={isLovedItem ? 'playlist-tab-loved' : 'playlist-tab-item'}
+                      data-playlist-id={pl.id}
+                      data-deleting={isDeletingPlaylist ? 'true' : 'false'}
+                      onClick={() => {
+                        if (isDeletingPlaylist) return;
+                        onSelectPlaylist(pl.id);
+                        exitSelectionMode();
+                      }}
+                    >
+                      {isLovedItem && (
+                        <KubaiIcons.HeartFilled size={13} className="text-[var(--signal)]" />
+                      )}
+                      <span>{pl.name}</span>
+                      <span className="font-mono-tabular text-[10px] text-[var(--ink-muted)]">
+                        {pl.trackIds.length}
+                      </span>
+                    </SwKey>
+                  </SwipeToDeleteRow>
                 );
               })}
             </div>
@@ -548,8 +649,9 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                     {!isLovedActive && playlists.length > 1 && activePlaylist && (
                       <button
                         type="button"
+                        data-testid="playlist-delete-current-btn"
                         onClick={() => {
-                          onDeletePlaylist(activePlaylist.id);
+                          animateAndDeletePlaylist(activePlaylist.id);
                           exitSelectionMode();
                         }}
                         className="font-mono-tabular text-[11px] text-[#F18B8B]/80 hover:text-[#F18B8B] cursor-pointer"
@@ -560,7 +662,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                   </>
                 ) : (
                   <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-                    Tap any track to play · Press Trash to select
+                    Tap track to play / stop · Press Trash to select
                   </span>
                 )}
               </div>
@@ -607,7 +709,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto p-2.5 sm:p-3">
+          <div ref={trackListScrollRef} className="flex-1 overflow-y-auto p-2.5 sm:p-3">
             {tracks.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center text-sm text-[var(--ink-muted)]">
                 {isLovedActive ? (
@@ -628,159 +730,199 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
             ) : displayMode === 'covers' ? (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
                 {tracks.map((trk, idx) => {
-                  const isCurrent = trk.id === currentTrackId;
+                  const isCurrent = trk.id === currentTrackId && !isRadioActive;
+                  const isPlayingThis = isCurrent && isPlaying;
+                  const isDeleting = deletingTrackIds.includes(trk.id);
                   const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
                   const quality = formatAudioQuality(trk);
                   return (
-                    <div
+                    <SwipeToDeleteRow
                       key={`${trk.id}-${idx}`}
-                      draggable
-                      onDragStart={(e) => handleTrackDragStart(e, trk.id, idx)}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setDragOverIndex(idx);
-                      }}
-                      onDrop={() => {
-                        if (dragIndex !== null && activePlaylist) {
-                          onReorderTracks(activePlaylist.id, dragIndex, idx);
-                        }
-                        setDragIndex(null);
-                        setDragOverIndex(null);
-                        setDraggingTrackIds([]);
-                      }}
-                      onDragEnd={() => {
-                        setDragIndex(null);
-                        setDragOverIndex(null);
-                        setDraggingTrackIds([]);
-                        setIsTrashOver(false);
-                      }}
-                      onClick={(e) => {
-                        if (selectionMode) {
-                          toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
-                        } else {
-                          onPlayTrack(trk);
-                        }
-                      }}
-                      className={`group relative flex select-none flex-col border transition-colors cursor-pointer ${
-                        dragOverIndex === idx
-                          ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
-                          : isSelected || isCurrent
-                            ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.08)]'
-                            : 'border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.55)] hover:border-[var(--hairline-strong)]'
-                      }`}
+                      enabled={swipeToDeleteEnabled}
+                      isDeleting={isDeleting}
+                      deleteAriaLabel={`Remove ${trk.title} from playlist`}
+                      testId="playlist-cover-swipe-row"
+                      beamTestId="playlist-track-delete-glow-beam"
+                      onRequestDelete={() => removeIdsFromActivePlaylist([trk.id], false)}
                     >
-                      <div className="relative aspect-square w-full overflow-hidden bg-[var(--well-bg)]">
-                        {trk.coverUrl ? (
-                          <img
-                            src={trk.coverUrl}
-                            alt={`${trk.title} artwork`}
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-[var(--ink-muted)]">
-                            <KubaiIcons.Deck size={36} />
-                          </div>
-                        )}
-                        {selectionMode && (
-                          <input
-                            type="checkbox"
-                            data-testid="playlist-track-checkbox"
-                            checked={isSelected}
-                            onChange={() => {}}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
-                            }}
-                            aria-label={`Select ${trk.title}`}
-                            className="absolute left-2 top-2 h-4 w-4 accent-[var(--signal)] cursor-pointer"
-                          />
-                        )}
-                        <button
-                          type="button"
-                          aria-label={`Play ${trk.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
+                      <div
+                        data-testid="playlist-cover-card"
+                        data-track-id={trk.id}
+                        data-deleting={isDeleting ? 'true' : 'false'}
+                        draggable={!isDeleting}
+                        onDragStart={(e) => {
+                          if (isDeleting) return;
+                          handleTrackDragStart(e, trk.id, idx);
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDragOverIndex(idx);
+                        }}
+                        onDrop={() => {
+                          if (dragIndex !== null && activePlaylist) {
+                            onReorderTracks(activePlaylist.id, dragIndex, idx);
+                          }
+                          setDragIndex(null);
+                          setDragOverIndex(null);
+                          setDraggingTrackIds([]);
+                        }}
+                        onDragEnd={() => {
+                          setDragIndex(null);
+                          setDragOverIndex(null);
+                          setDraggingTrackIds([]);
+                          setIsTrashOver(false);
+                        }}
+                        onClick={(e) => {
+                          if (isDeleting) return;
+                          if (selectionMode) {
+                            toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                          } else {
                             onPlayTrack(trk);
-                          }}
-                          className="absolute right-2 bottom-2 flex h-10 w-10 items-center justify-center border border-[var(--signal)] bg-[var(--signal)] text-[var(--signal-ink)] opacity-95 hover:brightness-110 cursor-pointer"
-                        >
-                          <KubaiIcons.Play size={16} />
-                        </button>
-                      </div>
-                      <div className="flex flex-col gap-1 p-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-sm font-medium text-[var(--ink)]">
-                            {trk.title}
-                          </span>
-                          <span className="font-mono-tabular text-[11px] text-[var(--signal)] shrink-0">
-                            {trk.bpm}
-                          </span>
-                        </div>
-                        <div className="truncate text-xs text-[var(--ink-muted)]">{trk.artist}</div>
-                        <div className="mt-0.5 flex items-center justify-between font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-                          <span className="truncate">{trk.style}</span>
-                          <span>{formatDuration(trk.duration)}</span>
-                        </div>
-                        <div className="font-mono-tabular text-[10px] text-[var(--ink-muted)] truncate">
-                          {quality.tier} · {trk.bitrateKbps} kbps
-                        </div>
-                        <div className="mt-1 flex items-center justify-end gap-1 border-t border-[var(--hairline)] pt-1.5">
+                          }
+                        }}
+                        className={`group relative flex select-none flex-col border transition-colors cursor-pointer ${
+                          isDeleting
+                            ? 'border-[#E15554]/85 bg-[#E15554]/14'
+                            : dragOverIndex === idx
+                              ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)]'
+                              : isSelected || isPlayingThis || isCurrent
+                                ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.08)]'
+                                : 'border-[var(--hairline)] bg-[var(--well-bg)] hover:border-[var(--hairline-strong)]'
+                        }`}
+                      >
+                        <div className="relative aspect-square w-full overflow-hidden bg-[var(--well-bg)]">
+                          {trk.coverUrl ? (
+                            <img
+                              src={trk.coverUrl}
+                              alt={`${trk.title} artwork`}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-[var(--ink-muted)]">
+                              <KubaiIcons.Deck size={36} />
+                            </div>
+                          )}
+                          {selectionMode && (
+                            <input
+                              type="checkbox"
+                              data-testid="playlist-track-checkbox"
+                              checked={isSelected}
+                              onChange={() => {}}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isDeleting) return;
+                                toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
+                              }}
+                              aria-label={`Select ${trk.title}`}
+                              className="absolute left-2 top-2 h-4 w-4 accent-[var(--signal)] cursor-pointer"
+                            />
+                          )}
                           <button
                             type="button"
-                            aria-label={`Move ${trk.title} earlier`}
-                            disabled={idx === 0}
+                            aria-pressed={isPlayingThis}
+                            aria-label={isPlayingThis ? `Stop ${trk.title}` : `Play ${trk.title}`}
+                            title={isPlayingThis ? `Stop ${trk.title}` : `Play ${trk.title}`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (activePlaylist) onReorderTracks(activePlaylist.id, idx, idx - 1);
+                              if (isDeleting) return;
+                              onPlayTrack(trk);
                             }}
-                            className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-30 cursor-pointer"
+                            className="absolute right-2 bottom-2 flex h-10 w-10 items-center justify-center border border-[var(--signal)] bg-[var(--signal)] text-[var(--signal-ink)] opacity-95 hover:brightness-110 cursor-pointer"
                           >
-                            <KubaiIcons.ChevronUp size={15} />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Move ${trk.title} later`}
-                            disabled={idx === tracks.length - 1}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (activePlaylist) onReorderTracks(activePlaylist.id, idx, idx + 1);
-                            }}
-                            className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-30 cursor-pointer"
-                          >
-                            <KubaiIcons.ChevronDown size={15} />
+                            {isPlayingThis ? <KubaiIcons.Stop size={15} /> : <KubaiIcons.Play size={16} />}
                           </button>
                         </div>
+                        <div className="flex flex-col gap-1 p-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-sm font-medium text-[var(--ink)]">
+                              {trk.title}
+                            </span>
+                            <span className="font-mono-tabular text-[11px] text-[var(--signal)] shrink-0">
+                              {trk.bpm}
+                            </span>
+                          </div>
+                          <div className="truncate text-xs text-[var(--ink-muted)]">{trk.artist}</div>
+                          <div className="mt-0.5 flex items-center justify-between font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                            <span className="truncate">{trk.style}</span>
+                            <span>{formatDuration(trk.duration)}</span>
+                          </div>
+                          <div className="font-mono-tabular text-[10px] text-[var(--ink-muted)] truncate">
+                            {quality.tier} · {trk.bitrateKbps} kbps
+                          </div>
+                          <div className="mt-1 flex items-center justify-end gap-1 border-t border-[var(--hairline)] pt-1.5">
+                            <button
+                              type="button"
+                              aria-label={`Move ${trk.title} earlier`}
+                              disabled={idx === 0}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (activePlaylist) onReorderTracks(activePlaylist.id, idx, idx - 1);
+                              }}
+                              className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-30 cursor-pointer"
+                            >
+                              <KubaiIcons.ChevronUp size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Move ${trk.title} later`}
+                              disabled={idx === tracks.length - 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (activePlaylist) onReorderTracks(activePlaylist.id, idx, idx + 1);
+                              }}
+                              className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-30 cursor-pointer"
+                            >
+                              <KubaiIcons.ChevronDown size={15} />
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
+                    </SwipeToDeleteRow>
                   );
                 })}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.7)] font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-                      <th className="w-14 py-2.5 pl-2 text-center font-medium">#</th>
-                      <th className="py-2.5 px-2 font-medium">Title / Artist</th>
-                      <th className="hidden md:table-cell py-2.5 px-2 font-medium">Style</th>
-                      <th className="py-2.5 px-2 text-right font-medium">BPM</th>
-                      <th className="hidden sm:table-cell py-2.5 px-2 font-medium">Quality / KBPS</th>
-                      <th className="py-2.5 px-2 text-right font-medium">Duration</th>
-                      <th className="w-24 py-2.5 pr-2 text-right font-medium">Order</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tracks.map((trk, idx) => {
-                      const isCurrent = trk.id === currentTrackId;
-                      const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
-                      const quality = formatAudioQuality(trk);
-                      return (
-                        <tr
-                          key={`${trk.id}-${idx}`}
+              <div className="flex flex-col">
+                {/* Tabular Column Header */}
+                <div className="grid grid-cols-[36px_minmax(0,1fr)_78px] sm:grid-cols-[52px_minmax(0,1fr)_128px_54px_62px_96px] md:grid-cols-[52px_minmax(0,1fr)_110px_132px_54px_64px_96px] items-center border-b border-[var(--hairline)] bg-[rgba(var(--well-rgb),0.7)] py-2.5 font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                  <div className="pl-2 text-center font-medium">#</div>
+                  <div className="px-2 font-medium">Title / Artist</div>
+                  <div className="hidden md:block px-2 font-medium">Style</div>
+                  <div className="hidden sm:block px-2 font-medium">Quality / KBPS</div>
+                  <div className="hidden sm:block px-2 text-right font-medium">BPM</div>
+                  <div className="hidden sm:block px-2 text-right font-medium">Duration</div>
+                  <div className="pr-2 text-right font-medium">Order</div>
+                </div>
+
+                {/* Swipe-enabled Tabular Tracklist Rows */}
+                <div className="flex flex-col">
+                  {tracks.map((trk, idx) => {
+                    const isCurrent = trk.id === currentTrackId && !isRadioActive;
+                    const isPlayingThis = isCurrent && isPlaying;
+                    const isDeleting = deletingTrackIds.includes(trk.id);
+                    const isSelected = selectionMode && selectedTrackIds.includes(trk.id);
+                    const quality = formatAudioQuality(trk);
+                    return (
+                      <SwipeToDeleteRow
+                        key={`${trk.id}-${idx}`}
+                        enabled={swipeToDeleteEnabled}
+                        isDeleting={isDeleting}
+                        deleteAriaLabel={`Remove ${trk.title} from playlist`}
+                        testId="playlist-track-swipe-row"
+                        beamTestId="playlist-track-delete-glow-beam"
+                        onRequestDelete={() => removeIdsFromActivePlaylist([trk.id], false)}
+                      >
+                        <div
                           data-testid="playlist-track-row"
-                          draggable
-                          onDragStart={(e) => handleTrackDragStart(e, trk.id, idx)}
+                          data-track-id={trk.id}
+                          data-playing={isPlayingThis ? 'true' : 'false'}
+                          data-deleting={isDeleting ? 'true' : 'false'}
+                          draggable={!isDeleting}
+                          onDragStart={(e) => {
+                            if (isDeleting) return;
+                            handleTrackDragStart(e, trk.id, idx);
+                          }}
                           onDragOver={(e) => {
                             e.preventDefault();
                             setDragOverIndex(idx);
@@ -800,21 +942,24 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                             setIsTrashOver(false);
                           }}
                           onClick={(e) => {
+                            if (isDeleting) return;
                             if (selectionMode) {
                               toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
                             } else {
                               onPlayTrack(trk);
                             }
                           }}
-                          className={`select-none border-b border-[var(--hairline)] transition-colors cursor-pointer ${
-                            dragOverIndex === idx
-                              ? 'bg-[rgba(var(--signal-rgb),0.16)] border-t-2 border-t-[var(--signal)]'
-                              : isSelected
-                                ? 'bg-[rgba(var(--signal-rgb),0.09)]'
-                                : 'hover:bg-[rgba(var(--panel-rgb),0.6)]'
+                          className={`grid grid-cols-[36px_minmax(0,1fr)_78px] sm:grid-cols-[52px_minmax(0,1fr)_128px_54px_62px_96px] md:grid-cols-[52px_minmax(0,1fr)_110px_132px_54px_64px_96px] items-center select-none border-b transition-colors cursor-pointer ${
+                            isDeleting
+                              ? 'border-[#E15554]/85 bg-[#E15554]/14'
+                              : dragOverIndex === idx
+                                ? 'border-[var(--hairline)] bg-[rgba(var(--signal-rgb),0.16)] border-t-2 border-t-[var(--signal)]'
+                                : isSelected || isPlayingThis
+                                  ? 'border-[var(--hairline)] bg-[rgba(var(--signal-rgb),0.09)]'
+                                  : 'border-[var(--hairline)] bg-[var(--panel-bg)] hover:bg-[rgba(var(--panel-rgb),0.85)]'
                           }`}
                         >
-                          <td className="py-2 pl-2 text-center font-mono-tabular text-xs text-[var(--ink-muted)] cursor-grab">
+                          <div className="py-2 pl-2 text-center font-mono-tabular text-xs text-[var(--ink-muted)] cursor-grab">
                             <div className="inline-flex items-center gap-1.5">
                               {selectionMode && (
                                 <input
@@ -824,6 +969,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                                   onChange={() => {}}
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    if (isDeleting) return;
                                     toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
                                   }}
                                   aria-label={`Select ${trk.title}`}
@@ -834,19 +980,30 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                                 {String(idx + 1).padStart(2, '0')}
                               </span>
                             </div>
-                          </td>
-                          <td className="py-2 px-2">
+                          </div>
+
+                          <div className="min-w-0 py-2 px-2">
                             <button
                               type="button"
+                              data-testid="playlist-track-play-btn"
+                              aria-pressed={isPlayingThis}
+                              title={
+                                selectionMode
+                                  ? `Select ${trk.title}`
+                                  : isPlayingThis
+                                    ? `Stop ${trk.title}`
+                                    : `Play ${trk.title}`
+                              }
                               onClick={(e) => {
                                 e.stopPropagation();
+                                if (isDeleting) return;
                                 if (selectionMode) {
                                   toggleSelectTrack(trk.id, idx, e.shiftKey, e.ctrlKey || e.metaKey);
                                 } else {
                                   onPlayTrack(trk);
                                 }
                               }}
-                              className="flex items-center gap-2.5 text-left cursor-pointer"
+                              className="flex w-full min-w-0 items-center gap-2.5 text-left cursor-pointer"
                             >
                               <div className="h-9 w-9 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">
                                 {trk.coverUrl ? (
@@ -862,7 +1019,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                                   </div>
                                 )}
                               </div>
-                              <div className="min-w-0">
+                              <div className="min-w-0 flex-1">
                                 <div
                                   className={`truncate text-sm font-medium ${
                                     isCurrent ? 'text-[var(--signal)]' : 'text-[var(--ink)]'
@@ -871,32 +1028,37 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                                   {trk.title}
                                 </div>
                                 <div className="truncate text-xs text-[var(--ink-muted)]">
-                                  {trk.artist} · {trk.album}
+                                  {trk.artist}
+                                  <span className="hidden sm:inline"> · {trk.album}</span>
+                                  <span className="sm:hidden"> · {trk.bpm} BPM</span>
                                 </div>
                               </div>
                             </button>
-                          </td>
-                          <td className="hidden md:table-cell py-2 px-2 text-xs text-[var(--ink-muted)]">
+                          </div>
+
+                          <div className="hidden md:block truncate py-2 px-2 text-xs text-[var(--ink-muted)]">
                             {trk.style}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-tabular text-xs text-[var(--ink)]">
-                            {trk.bpm}
-                          </td>
-                          <td
-                            className="hidden sm:table-cell py-2 px-2 font-mono-tabular text-xs"
+                          </div>
+
+                          <div
+                            className="hidden sm:block py-2 px-2 font-mono-tabular text-xs"
                             title={quality.detailed}
                           >
-                            <div className="text-[var(--ink)] whitespace-nowrap">
-                              {quality.compact}
-                            </div>
-                            <div className="text-[10px] text-[var(--ink-muted)] whitespace-nowrap">
+                            <div className="text-[var(--ink)] truncate">{quality.compact}</div>
+                            <div className="text-[10px] text-[var(--ink-muted)] truncate">
                               {quality.tier}
                             </div>
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono-tabular text-xs text-[var(--ink-muted)]">
+                          </div>
+
+                          <div className="hidden sm:block py-2 px-2 text-right font-mono-tabular text-xs text-[var(--ink)]">
+                            {trk.bpm}
+                          </div>
+
+                          <div className="hidden sm:block py-2 px-2 text-right font-mono-tabular text-xs text-[var(--ink-muted)]">
                             {formatDuration(trk.duration)}
-                          </td>
-                          <td className="py-2 pr-2 text-right">
+                          </div>
+
+                          <div className="py-2 pr-2 text-right">
                             <div className="inline-flex items-center gap-0.5">
                               <button
                                 type="button"
@@ -950,12 +1112,12 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                                 <KubaiIcons.ChevronDown size={15} />
                               </button>
                             </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                          </div>
+                        </div>
+                      </SwipeToDeleteRow>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>

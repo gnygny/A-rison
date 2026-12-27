@@ -1,5 +1,80 @@
-import type { DriveInfo, Track } from '../types/audio';
+import type { DriveInfo, Track, VirtualFolderNode } from '../types/audio';
 import { detectAudioFormat } from './audioLogic';
+
+export const DEFAULT_ANDROID_DOWNLOAD_PATH = '/storage/emulated/0/Download';
+
+export function isAndroidRuntime(
+  userAgent?: string,
+  hostname?: string,
+  androidCoreFlag?: unknown
+): boolean {
+  const ua =
+    userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+  const host =
+    hostname ?? (typeof window !== 'undefined' ? window.location.hostname : '');
+  const core =
+    androidCoreFlag ??
+    (typeof window !== 'undefined'
+      ? (window as unknown as { __AERISON_ANDROID_CORE__?: string }).__AERISON_ANDROID_CORE__
+      : undefined);
+  return /Android/i.test(ua) || host === 'appassets.androidplatform.net' || Boolean(core);
+}
+
+export function getAndroidDownloadPath(): string {
+  if (typeof window !== 'undefined') {
+    const injected = (
+      window as unknown as { __AERISON_ANDROID_DOWNLOAD_PATH__?: string }
+    ).__AERISON_ANDROID_DOWNLOAD_PATH__;
+    if (typeof injected === 'string' && injected.trim().length > 0) {
+      return injected.trim();
+    }
+  }
+  return DEFAULT_ANDROID_DOWNLOAD_PATH;
+}
+
+export function buildAndroidDefaultDrives(
+  downloadPath = getAndroidDownloadPath()
+): DriveInfo[] {
+  return [
+    {
+      id: 'drive-android-download',
+      label: downloadPath,
+      path: downloadPath,
+      kind: 'virtual',
+    },
+  ];
+}
+
+export function buildAndroidDefaultFolders(
+  downloadPath = getAndroidDownloadPath(),
+  allTrackIds: string[] = ['trk-01', 'trk-02', 'trk-03', 'trk-04', 'trk-05', 'trk-06', 'trk-07', 'trk-08']
+): VirtualFolderNode[] {
+  const cleanRoot = downloadPath.replace(/\/+$/, '');
+  return [
+    {
+      id: 'dir-android-download',
+      name: 'Download',
+      path: cleanRoot,
+      driveId: 'drive-android-download',
+      trackIds: allTrackIds,
+    },
+  ];
+}
+
+export function mapTrackPathsForAndroid(
+  tracks: Track[],
+  downloadPath = getAndroidDownloadPath()
+): Track[] {
+  const cleanRoot = downloadPath.replace(/\/+$/, '');
+  return tracks.map((t) => {
+    const fileName = t.filePath.split(/[\\/]/).filter(Boolean).pop() || `${t.id}.${t.format.toLowerCase()}`;
+    return {
+      ...t,
+      driveId: 'drive-android-download',
+      filePath: `${cleanRoot}/${fileName}`,
+    };
+  });
+}
 
 export interface NativeDirEntry {
   name: string;
@@ -25,10 +100,15 @@ export interface PickedDirectoryFile {
   handleKey?: string;
 }
 
-// IndexedDB store for lightweight FileSystemFileHandle references (NEVER stores audio file bytes!)
+// IndexedDB store for lightweight FileSystemFileHandle references, track metadata, and cover art
+// (NEVER stores full audio file bytes!)
 const IDB_NAME = 'aerison_file_handles_v1';
+const IDB_VERSION = 2;
 const IDB_STORE = 'handles';
+const IDB_COVERS_STORE = 'covers';
+const IDB_LIBRARY_STORE = 'library';
 const IMPORTED_TRACKS_STORAGE_KEY = 'aerison_imported_tracks_v1';
+const MAX_INLINE_LS_COVER_CHARS = 32_000;
 
 interface FileSystemHandleLike {
   kind: 'file' | 'directory';
@@ -51,11 +131,17 @@ function openHandleDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE)) {
           db.createObjectStore(IDB_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_COVERS_STORE)) {
+          db.createObjectStore(IDB_COVERS_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_LIBRARY_STORE)) {
+          db.createObjectStore(IDB_LIBRARY_STORE);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -112,21 +198,149 @@ export async function deleteFileHandleRef(key: string): Promise<void> {
 }
 
 /**
- * Persists lightweight imported track references (metadata + nativePath / fileHandleKey only; NEVER full audio bytes).
+ * Persists track cover artwork and full track metadata into IndexedDB so embedded covers
+ * and large libraries survive app close & reopen without hitting localStorage 5MB quota.
+ */
+export async function saveLibrarySnapshotToIdb(tracks: Track[]): Promise<void> {
+  const db = await openHandleDb();
+  if (!db) return;
+  const sanitized = tracks
+    .filter((t) => t.isLocalImport)
+    .map((t) => {
+      const copy: Track = { ...t };
+      if (copy.sourceUrl?.startsWith('blob:')) {
+        delete copy.sourceUrl;
+      }
+      if (copy.coverUrl?.startsWith('blob:')) {
+        delete copy.coverUrl;
+      }
+      return copy;
+    });
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction([IDB_LIBRARY_STORE, IDB_COVERS_STORE], 'readwrite');
+      const libStore = tx.objectStore(IDB_LIBRARY_STORE);
+      const coverStore = tx.objectStore(IDB_COVERS_STORE);
+      libStore.put(sanitized, 'imported_tracks');
+
+      // Store non-blob covers for every track (including edited/enriched tracks)
+      for (const t of tracks) {
+        if (t.coverUrl && !t.coverUrl.startsWith('blob:')) {
+          coverStore.put(
+            { coverUrl: t.coverUrl, coverSource: t.coverSource },
+            t.id
+          );
+        }
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function deleteTrackCoversFromIdb(trackIds: string[]): Promise<void> {
+  if (trackIds.length === 0) return;
+  const db = await openHandleDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_COVERS_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_COVERS_STORE);
+      for (const id of trackIds) {
+        store.delete(id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadLibrarySnapshotFromIdb(): Promise<{
+  tracks: Track[];
+  coversById: Record<string, { coverUrl: string; coverSource?: Track['coverSource'] }>;
+}> {
+  const db = await openHandleDb();
+  if (!db) return { tracks: [], coversById: {} };
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction([IDB_LIBRARY_STORE, IDB_COVERS_STORE], 'readonly');
+      const libReq = tx.objectStore(IDB_LIBRARY_STORE).get('imported_tracks');
+      const coversById: Record<string, { coverUrl: string; coverSource?: Track['coverSource'] }> = {};
+      const cursorReq = tx.objectStore(IDB_COVERS_STORE).openCursor();
+
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as { coverUrl?: string; coverSource?: Track['coverSource'] } | undefined;
+          if (typeof cursor.key === 'string' && val?.coverUrl && !val.coverUrl.startsWith('blob:')) {
+            coversById[cursor.key] = { coverUrl: val.coverUrl, coverSource: val.coverSource };
+          }
+          cursor.continue();
+        }
+      };
+
+      tx.oncomplete = () => {
+        const rawTracks = libReq.result;
+        const tracks = Array.isArray(rawTracks)
+          ? rawTracks.filter(
+              (item): item is Track =>
+                Boolean(item && typeof item.id === 'string' && typeof item.filePath === 'string')
+            )
+          : [];
+        resolve({ tracks, coversById });
+      };
+      tx.onerror = () => resolve({ tracks: [], coversById: {} });
+    } catch {
+      resolve({ tracks: [], coversById: {} });
+    }
+  });
+}
+
+/**
+ * Persists lightweight imported track references (metadata + nativePath / fileHandleKey + cover ref;
+ * NEVER copies full audio bytes). Large embedded data-URI covers are stored in IndexedDB so
+ * localStorage never overflows.
  */
 export function saveImportedTrackRefs(tracks: Track[]): void {
+  const localRefs = tracks
+    .filter((t) => t.isLocalImport)
+    .map((t) => {
+      // Strip transient blob: URLs so we never persist broken object URLs or binary data
+      const { sourceUrl: _omit, ...rest } = t;
+      if (rest.coverUrl?.startsWith('blob:')) {
+        delete rest.coverUrl;
+      }
+      if (rest.coverUrl && rest.coverUrl.startsWith('data:') && rest.coverUrl.length > MAX_INLINE_LS_COVER_CHARS) {
+        // Full cover is stored in IndexedDB; keep localStorage compact
+        delete rest.coverUrl;
+      }
+      return rest;
+    });
+
   try {
-    const localRefs = tracks
-      .filter((t) => t.isLocalImport)
-      .map((t) => {
-        // Strip transient blob: URLs so we never persist broken object URLs or binary data
-        const { sourceUrl: _omit, ...rest } = t;
-        return rest;
-      });
     localStorage.setItem(IMPORTED_TRACKS_STORAGE_KEY, JSON.stringify(localRefs));
   } catch {
-    // ignore storage quota errors
+    // Retry without any inline data-URI covers if localStorage is tight
+    try {
+      const ultraCompact = localRefs.map((t) => {
+        if (t.coverUrl?.startsWith('data:')) {
+          const { coverUrl: _drop, ...slim } = t;
+          return slim;
+        }
+        return t;
+      });
+      localStorage.setItem(IMPORTED_TRACKS_STORAGE_KEY, JSON.stringify(ultraCompact));
+    } catch {
+      // IndexedDB still stores the complete snapshot
+    }
   }
+
+  void saveLibrarySnapshotToIdb(tracks);
 }
 
 export function loadImportedTrackRefs(): Track[] {
@@ -291,10 +505,11 @@ export async function verifyTrackAccessibility(track: Track): Promise<boolean> {
     }
   }
 
-  // 3. Session-only browser blob URL check (revoked/missing after page reload -> no longer accessible)
+  // 3. Session-only browser blob URL check (blob: URLs only support GET, not HEAD)
   if (track.sourceUrl && track.sourceUrl.startsWith('blob:')) {
     try {
-      const res = await fetch(track.sourceUrl, { method: 'HEAD' });
+      const res = await fetch(track.sourceUrl, { method: 'GET' });
+      void res.body?.cancel();
       return res.ok;
     } catch {
       return false;
@@ -316,7 +531,8 @@ export async function resolveTrackSourceForPlayback(track: Track): Promise<strin
   if (track.sourceUrl) {
     if (track.sourceUrl.startsWith('blob:')) {
       try {
-        const res = await fetch(track.sourceUrl, { method: 'HEAD' });
+        const res = await fetch(track.sourceUrl, { method: 'GET' });
+        void res.body?.cancel();
         if (res.ok) return track.sourceUrl;
       } catch {
         // fall through to fileHandleKey recovery

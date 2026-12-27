@@ -9,6 +9,9 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="AerisonIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AerisonIcon.ico" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Aerison">
         <Component Id="MainExecutable" Guid="3A91F6C4-8D2B-4E7A-B51F-9C0E2D4A7B11">
@@ -25,7 +28,8 @@
             Name="Aerison"
             Description="Aerison Hi-Fi Music and Radio Player"
             Target="[INSTALLFOLDER]Aerison.exe"
-            WorkingDirectory="INSTALLFOLDER" />
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="AerisonIcon.ico" />
           <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
           <RegistryValue
             Root="HKCU"
@@ -45,7 +49,8 @@
           Name="Aerison"
           Description="Aerison Hi-Fi Music and Radio Player"
           Target="[INSTALLFOLDER]Aerison.exe"
-          WorkingDirectory="INSTALLFOLDER" />
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AerisonIcon.ico" />
         <RegistryValue
           Root="HKCU"
           Key="Software\AerisonAudio\Aerison"

@@ -44,9 +44,9 @@ mod desktop_shell {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tao::window::{Fullscreen, WindowBuilder};
+    use tao::window::{Fullscreen, Icon, WindowBuilder};
     use wry::http::Request;
-    use wry::WebViewBuilder;
+    use wry::{WebContext, WebViewBuilder};
 
     #[cfg(target_os = "linux")]
     use tao::platform::unix::WindowExtUnix;
@@ -54,6 +54,7 @@ mod desktop_shell {
     use wry::WebViewBuilderExtUnix;
 
     static WEB_DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web-dist");
+    static APP_ICON_RGBA_64: &[u8] = include_bytes!("../assets/aerison-icon-64.rgba");
 
     #[derive(Debug, Clone)]
     enum UserEvent {
@@ -64,6 +65,27 @@ mod desktop_shell {
         DragWindow,
         MinimizeWindow,
         CloseWindow,
+        UpgradeApp(String),
+    }
+
+    fn resolve_webview_data_dir() -> Option<std::path::PathBuf> {
+        // Portable mode: if aerison.portable.ini exists next to the executable, store user data beside it
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                if exe_dir.join("aerison.portable.ini").exists() {
+                    let portable_dir = exe_dir.join("aerison-data");
+                    let _ = std::fs::create_dir_all(&portable_dir);
+                    return Some(portable_dir);
+                }
+            }
+        }
+        // Installed mode: use a writable per-user application data folder so settings, tracks, and covers persist
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+            .or_else(|| std::env::var_os("HOME"))?;
+        let dir = std::path::PathBuf::from(base).join("Aerison").join("webview-data");
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
     }
 
     pub fn run() -> Result<()> {
@@ -73,16 +95,26 @@ mod desktop_shell {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
-        let window = WindowBuilder::new()
+        let window_icon = Icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok();
+
+        let mut window_builder = WindowBuilder::new()
             .with_title("Aérison")
             .with_decorations(false)
             .with_resizable(true)
             .with_inner_size(LogicalSize::new(1220.0, 780.0))
-            .with_min_inner_size(LogicalSize::new(420.0, 172.0))
+            .with_min_inner_size(LogicalSize::new(420.0, 172.0));
+
+        if let Some(icon) = window_icon {
+            window_builder = window_builder.with_window_icon(Some(icon));
+        }
+
+        let window = window_builder
             .build(&event_loop)
             .context("failed to create native desktop window")?;
 
-        let builder = WebViewBuilder::new()
+        let mut web_context = WebContext::new(resolve_webview_data_dir());
+
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_url(&app_url)
             .with_background_color((11, 13, 17, 255))
             .with_ipc_handler(move |req: Request<String>| {
@@ -95,7 +127,9 @@ mod desktop_shell {
                     "window:drag" => Some(UserEvent::DragWindow),
                     "window:minimize" => Some(UserEvent::MinimizeWindow),
                     "window:close" => Some(UserEvent::CloseWindow),
-                    _ => None,
+                    _ => cmd
+                        .strip_prefix("app:upgrade:")
+                        .map(|u| UserEvent::UpgradeApp(u.trim().to_string())),
                 };
                 if let Some(e) = evt {
                     let _ = proxy.send_event(e);
@@ -152,15 +186,155 @@ mod desktop_shell {
                     UserEvent::CloseWindow => {
                         *control_flow = ControlFlow::Exit;
                     }
+                    UserEvent::UpgradeApp(url) => {
+                        spawn_native_upgrade(url);
+                    }
                 },
                 _ => {}
             }
         });
     }
 
+    fn is_allowed_github_upgrade_url(url: &str) -> bool {
+        if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        let rest = &url["https://".len()..];
+        let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+        matches!(
+            host.as_str(),
+            "github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "codeload.github.com"
+        )
+    }
+
+    fn spawn_native_upgrade(url: String) {
+        if !is_allowed_github_upgrade_url(&url) {
+            tracing::warn!("Blocked upgrade URL outside GitHub allowlist");
+            return;
+        }
+
+        thread::spawn(move || {
+            let file_name = url
+                .split('/')
+                .last()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            let lower = file_name.to_ascii_lowercase();
+            let is_direct_binary = lower.ends_with(".msi")
+                || lower.ends_with(".exe")
+                || lower.ends_with(".dmg")
+                || lower.ends_with(".appimage")
+                || lower.ends_with(".zip")
+                || lower.ends_with(".tar.gz")
+                || lower.ends_with(".deb");
+
+            if is_direct_binary {
+                let sanitized_name: String = file_name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                if !sanitized_name.is_empty() && !sanitized_name.contains("..") {
+                    let out_dir = std::env::temp_dir().join("aerison-updates");
+                    let _ = std::fs::create_dir_all(&out_dir);
+                    let target_path = out_dir.join(&sanitized_name);
+
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        let downloaded = rt.block_on(async {
+                            let client = reqwest::Client::builder()
+                                .user_agent("Aerison-Updater/1.0")
+                                .build()
+                                .ok()?;
+                            let resp = client.get(&url).send().await.ok()?;
+                            if !resp.status().is_success() {
+                                return None;
+                            }
+                            let bytes = resp.bytes().await.ok()?;
+                            std::fs::write(&target_path, &bytes).ok()?;
+                            Some(target_path.clone())
+                        });
+
+                        if let Some(local_pkg) = downloaded {
+                            #[cfg(target_os = "linux")]
+                            {
+                                if lower.ends_with(".appimage") {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    if let Ok(meta) = std::fs::metadata(&local_pkg) {
+                                        let mut perms = meta.permissions();
+                                        perms.set_mode(0o755);
+                                        let _ = std::fs::set_permissions(&local_pkg, perms);
+                                    }
+                                    let _ = std::process::Command::new(&local_pkg).spawn();
+                                    return;
+                                }
+                                let _ = std::process::Command::new("xdg-open").arg(&local_pkg).spawn();
+                                return;
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ = std::process::Command::new("open").arg(&local_pkg).spawn();
+                                return;
+                            }
+                            #[cfg(target_os = "windows")]
+                            {
+                                if lower.ends_with(".msi") {
+                                    let _ = std::process::Command::new("msiexec")
+                                        .arg("/i")
+                                        .arg(&local_pkg)
+                                        .spawn();
+                                } else if lower.ends_with(".exe") {
+                                    let _ = std::process::Command::new(&local_pkg).spawn();
+                                } else {
+                                    let _ = std::process::Command::new("explorer")
+                                        .arg(&local_pkg)
+                                        .spawn();
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback: open verified GitHub release/actions page via native OS launcher (no shell)
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("rundll32")
+                    .args(["url.dll,FileProtocolHandler", &url])
+                    .spawn();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").arg(&url).spawn();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+        });
+    }
+
     fn spawn_embedded_asset_server() -> Result<u16> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").context("failed to bind loopback asset server")?;
+        // Bind a deterministic fixed port first so WebView localStorage & IndexedDB keep the same origin across restarts
+        let mut bound_listener: Option<TcpListener> = None;
+        for candidate_port in 47821u16..=47830u16 {
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", candidate_port)) {
+                bound_listener = Some(l);
+                break;
+            }
+        }
+        let listener = match bound_listener {
+            Some(l) => l,
+            None => TcpListener::bind("127.0.0.1:0")
+                .context("failed to bind loopback asset server")?,
+        };
         let port = listener.local_addr()?.port();
 
         thread::spawn(move || {

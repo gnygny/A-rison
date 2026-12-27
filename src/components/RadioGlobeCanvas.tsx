@@ -27,6 +27,11 @@ interface RadioGlobeCanvasProps {
   activeStationId: string | null;
   isPlaying?: boolean;
   selectedStationId: string | null;
+  deleteSelectionMode?: boolean;
+  selectedDeleteIds?: string[];
+  onToggleDeleteSelect?: (stationId: string) => void;
+  onDragStartStations?: (stationIds: string[]) => void;
+  onDragEndStations?: () => void;
   onSelectStation: (station: RadioStation) => void;
   onPlayStation: (station: RadioStation) => void;
 }
@@ -149,6 +154,11 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
   activeStationId,
   isPlaying = false,
   selectedStationId,
+  deleteSelectionMode = false,
+  selectedDeleteIds = [],
+  onToggleDeleteSelect,
+  onDragStartStations,
+  onDragEndStations,
   onSelectStation,
   onPlayStation,
 }) => {
@@ -570,17 +580,20 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           ctx.stroke();
         }
 
-        if (isActive || isSelected) {
+        const isDeleteMarked = deleteSelectionMode && selectedDeleteIds.includes(st.id);
+        if (isActive || isSelected || isDeleteMarked) {
           ctx.beginPath();
-          ctx.arc(x, y, isActive ? 9.5 : 7.5, 0, Math.PI * 2);
-          ctx.strokeStyle = isHam
-            ? isActive
-              ? '#00F0FF'
-              : 'rgba(34, 211, 238, 0.85)'
-            : isActive
-              ? '#F26419'
-              : 'rgba(255, 240, 210, 0.85)';
-          ctx.lineWidth = 1.25;
+          ctx.arc(x, y, isDeleteMarked ? 10.5 : isActive ? 9.5 : 7.5, 0, Math.PI * 2);
+          ctx.strokeStyle = isDeleteMarked
+            ? '#E15554'
+            : isHam
+              ? isActive
+                ? '#00F0FF'
+                : 'rgba(34, 211, 238, 0.85)'
+              : isActive
+                ? '#F26419'
+                : 'rgba(255, 240, 210, 0.85)';
+          ctx.lineWidth = isDeleteMarked ? 1.8 : 1.25;
           ctx.stroke();
         }
       }
@@ -822,17 +835,20 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           ctx.stroke();
         }
 
-        if (isActive || isSelected) {
+        const isDeleteMarked = deleteSelectionMode && selectedDeleteIds.includes(st.id);
+        if (isActive || isSelected || isDeleteMarked) {
           ctx.beginPath();
-          ctx.arc(p.x, p.y, isActive ? 9.5 : 7.5, 0, Math.PI * 2);
-          ctx.strokeStyle = isHam
-            ? isActive
-              ? '#00F0FF'
-              : 'rgba(34, 211, 238, 0.85)'
-            : isActive
-              ? '#F26419'
-              : 'rgba(255, 240, 210, 0.85)';
-          ctx.lineWidth = 1.25;
+          ctx.arc(p.x, p.y, isDeleteMarked ? 10.5 : isActive ? 9.5 : 7.5, 0, Math.PI * 2);
+          ctx.strokeStyle = isDeleteMarked
+            ? '#E15554'
+            : isHam
+              ? isActive
+                ? '#00F0FF'
+                : 'rgba(34, 211, 238, 0.85)'
+              : isActive
+                ? '#F26419'
+                : 'rgba(255, 240, 210, 0.85)';
+          ctx.lineWidth = isDeleteMarked ? 1.8 : 1.25;
           ctx.stroke();
         }
       }
@@ -878,6 +894,8 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
     selectedStationId,
     hoveredStation,
     highlightedCountry,
+    deleteSelectionMode,
+    selectedDeleteIds,
   ]);
 
   const findHitStation = (clientX: number, clientY: number): RadioStation | null => {
@@ -972,7 +990,11 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
       const hit = findHitStation(e.clientX, e.clientY);
       if (hit) {
         onSelectStation(hit);
-        onPlayStation(hit);
+        if (deleteSelectionMode && onToggleDeleteSelect) {
+          onToggleDeleteSelect(hit.id);
+        } else {
+          onPlayStation(hit);
+        }
       }
     }
   };
@@ -1181,50 +1203,81 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
         </SwKey>
       </div>
 
-      {/* Bottom Station Inspector Strip */}
+      {/* Bottom Station Inspector Strip (draggable to Trash bin) */}
       {focusedStation && (
-        <div className="absolute right-3 bottom-3 left-3 flex flex-wrap items-center justify-between gap-2 border border-[#243242] bg-[#070E18]/92 px-3 py-2 backdrop-blur-xs">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span
-                className={`inline-block h-2 w-2 shrink-0 ${
-                  focusedStation.category === 'ham'
-                    ? 'rotate-45 bg-[#22D3EE]'
-                    : 'rounded-full bg-[#F0B65E]'
-                }`}
+        <div
+          data-testid="globe-station-inspector"
+          data-station-id={focusedStation.id}
+          draggable
+          onDragStart={(e) => {
+            const ids =
+              deleteSelectionMode && selectedDeleteIds.includes(focusedStation.id)
+                ? selectedDeleteIds
+                : [focusedStation.id];
+            onDragStartStations?.(ids);
+            e.dataTransfer.effectAllowed = 'move';
+            try {
+              e.dataTransfer.setData('application/x-aerison-radio-ids', JSON.stringify(ids));
+            } catch {
+              // ignore dataTransfer restrictions
+            }
+          }}
+          onDragEnd={() => onDragEndStations?.()}
+          className="absolute right-3 bottom-3 left-3 flex flex-wrap items-center justify-between gap-2 border border-[#243242] bg-[#070E18]/92 px-3 py-2 backdrop-blur-xs cursor-grab active:cursor-grabbing"
+        >
+          <div className="min-w-0 flex items-center gap-2.5">
+            {deleteSelectionMode && onToggleDeleteSelect && (
+              <input
+                type="checkbox"
+                data-testid="globe-delete-checkbox"
+                checked={selectedDeleteIds.includes(focusedStation.id)}
+                onChange={() => onToggleDeleteSelect(focusedStation.id)}
+                aria-label={`Select ${focusedStation.name} for deletion`}
+                className="h-4 w-4 shrink-0 accent-[#E15554] cursor-pointer"
               />
-              <span className="truncate text-sm font-medium text-[#ECEAE4]">
-                {focusedStation.name}
-              </span>
-              {focusedStation.category === 'ham' && focusedStation.callsign && (
-                <span className="font-mono-tabular text-[11px] font-semibold text-[#22D3EE]">
-                  {focusedStation.callsign}
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-block h-2 w-2 shrink-0 ${
+                    focusedStation.category === 'ham'
+                      ? 'rotate-45 bg-[#22D3EE]'
+                      : 'rounded-full bg-[#F0B65E]'
+                  }`}
+                />
+                <span className="truncate text-sm font-medium text-[#ECEAE4]">
+                  {focusedStation.name}
                 </span>
-              )}
-              <span
-                className={`font-mono-tabular text-[11px] ${
-                  focusedStation.category === 'ham' ? 'text-[#22D3EE]' : 'text-[var(--signal)]'
-                }`}
-              >
-                {focusedStation.country}
-              </span>
-              {hoveredCountryName && (
-                <span className="hidden sm:inline font-mono-tabular text-[10px] text-[#98B4CA]">
-                  · {hoveredCountryName}
+                {focusedStation.category === 'ham' && focusedStation.callsign && (
+                  <span className="font-mono-tabular text-[11px] font-semibold text-[#22D3EE]">
+                    {focusedStation.callsign}
+                  </span>
+                )}
+                <span
+                  className={`font-mono-tabular text-[11px] ${
+                    focusedStation.category === 'ham' ? 'text-[#22D3EE]' : 'text-[var(--signal)]'
+                  }`}
+                >
+                  {focusedStation.country}
                 </span>
-              )}
-            </div>
-            <div className="font-mono-tabular text-[11px] text-[#8FA0B2] truncate">
-              {focusedStation.city} · {focusedStation.genre}
-              {focusedStation.frequencyMhz
-                ? ` · ${focusedStation.frequencyMhz}${
-                    focusedStation.modulation ? ` (${focusedStation.modulation})` : ''
-                  }`
-                : ''}{' '}
-              · {focusedStation.protocol} · {focusedStation.codec} {focusedStation.bitrate} kbps
-              {projection === 'flat'
-                ? ` · ROT ${Math.round(flatView.rotationDeg)}° · ${flatView.zoom.toFixed(1)}x`
-                : ` · ${globeView.zoom.toFixed(1)}x`}
+                {hoveredCountryName && (
+                  <span className="hidden sm:inline font-mono-tabular text-[10px] text-[#98B4CA]">
+                    · {hoveredCountryName}
+                  </span>
+                )}
+              </div>
+              <div className="font-mono-tabular text-[11px] text-[#8FA0B2] truncate">
+                {focusedStation.city} · {focusedStation.genre}
+                {focusedStation.frequencyMhz
+                  ? ` · ${focusedStation.frequencyMhz}${
+                      focusedStation.modulation ? ` (${focusedStation.modulation})` : ''
+                    }`
+                  : ''}{' '}
+                · {focusedStation.protocol} · {focusedStation.codec} {focusedStation.bitrate} kbps
+                {projection === 'flat'
+                  ? ` · ROT ${Math.round(flatView.rotationDeg)}° · ${flatView.zoom.toFixed(1)}x`
+                  : ` · ${globeView.zoom.toFixed(1)}x`}
+              </div>
             </div>
           </div>
           {(() => {

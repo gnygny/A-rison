@@ -48,20 +48,32 @@ import {
   sanitizeUniqueStations,
 } from './utils/audioLogic';
 import {
-  buildCoverCacheKey,
-  fetchCoverArtOnline,
-  NEUTRAL_COVER_DATA_URI,
   resolveTrackMetadataAndCover,
-  setCachedCover,
+  resolveTrackMetadataAndCoverFromUrl,
 } from './utils/coverArt';
 import {
+  checkForGitHubUpdate,
+  loadInstalledVersionState,
+  performTransparentUpgrade,
+  type InstalledVersionState,
+  type UpdateCheckResult,
+  type UpgradeProgressState,
+} from './utils/githubUpdater';
+import {
+  buildAndroidDefaultDrives,
+  buildAndroidDefaultFolders,
   buildLightweightTrackRef,
   deleteFileHandleRef,
+  deleteTrackCoversFromIdb,
   fetchNativeDrives,
+  getAndroidDownloadPath,
+  getFileHandleRef,
+  isAndroidRuntime,
   loadImportedTrackRefs,
+  loadLibrarySnapshotFromIdb,
+  mapTrackPathsForAndroid,
   resolveTrackSourceForPlayback,
   saveImportedTrackRefs,
-  verifyTrackAccessibility,
   type PickedDirectoryFile,
 } from './utils/localFsBridge';
 import {
@@ -89,8 +101,16 @@ const SCREENS: {
 
 const STORAGE_KEYS = {
   playlists: 'sonor_playlists_v1',
+  activePlaylistId: 'sonor_active_playlist_v1',
+  currentTrackId: 'sonor_current_track_v1',
   stations: 'sonor_stations_v1',
+  deletedStations: 'sonor_deleted_stations_v1',
+  deletedStarterTracks: 'sonor_deleted_starter_tracks_v1',
   appearance: 'sonor_appearance_v1',
+  windowSize: 'sonor_window_size_v1',
+  playback: 'sonor_playback_v1',
+  autoDj: 'sonor_autodj_v1',
+  eq: 'sonor_eq_v1',
   dspFx: 'sonor_dsp_fx_v1',
   autoGain: 'sonor_autogain_v1',
 };
@@ -118,6 +138,50 @@ const DEFAULT_DSP_EFFECTS: DspEffectsConfig = {
   dolbyAtmosDepth: 65,
 };
 
+const DEFAULT_AUTO_DJ: AutoDjConfig = {
+  enabled: true,
+  beatSync: true,
+  crossfadeSeconds: 6,
+  curve: 'bass-swap',
+  autoTriggerRemainingSec: 7,
+};
+
+interface PersistedPlaybackSettings {
+  volume: number;
+  muted: boolean;
+  shuffle: boolean;
+  repeat: boolean;
+}
+
+const DEFAULT_PLAYBACK_SETTINGS: PersistedPlaybackSettings = {
+  volume: 0.78,
+  muted: false,
+  shuffle: false,
+  repeat: false,
+};
+
+interface PersistedEqSettings {
+  bands: EqBand[];
+  activePresetId: string;
+  preamp: number;
+  qFactor: number;
+  stereoWidth: number;
+  subHarmonic: number;
+  limiterDb: number;
+  bypass: boolean;
+}
+
+const DEFAULT_EQ_SETTINGS: PersistedEqSettings = {
+  bands: DEFAULT_EQ_BANDS,
+  activePresetId: 'flat',
+  preamp: 0,
+  qFactor: 1.4,
+  stereoWidth: 100,
+  subHarmonic: 0,
+  limiterDb: -1,
+  bypass: false,
+};
+
 function loadStoredArray<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
@@ -129,12 +193,32 @@ function loadStoredArray<T>(key: string, fallback: T): T {
   }
 }
 
+function loadStoredStringList(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function loadStoredObject<T extends object>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? { ...fallback, ...parsed } : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function loadStoredString(key: string, fallback: string): string {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw && raw.length > 0 ? raw : fallback;
   } catch {
     return fallback;
   }
@@ -162,33 +246,75 @@ function blendHairlineStrong(hex: string, isLight?: boolean): string {
 }
 
 export default function App() {
-  // Core library & lightweight reference-only persistence for imported local tracks
+  const [isAndroidApp, setIsAndroidApp] = useState<boolean>(() => isAndroidRuntime());
+  const [androidDownloadPath, setAndroidDownloadPath] = useState<string>(() =>
+    getAndroidDownloadPath()
+  );
+
+  // Track IDs explicitly deleted by user so deleted starter tracks & stations stay deleted after restart
+  const [deletedStarterTrackIds, setDeletedStarterTrackIds] = useState<string[]>(() =>
+    loadStoredStringList(STORAGE_KEYS.deletedStarterTracks)
+  );
+  const [deletedStationIds, setDeletedStationIds] = useState<string[]>(() =>
+    loadStoredStringList(STORAGE_KEYS.deletedStations)
+  );
+  const deletedStationIdsRef = useRef<string[]>(deletedStationIds);
+  deletedStationIdsRef.current = deletedStationIds;
+
+  // Core library & persistent imported tracks (kept across close & reopen until explicitly deleted by user)
   const [tracksById, setTracksById] = useState<Record<string, Track>>(() => {
-    const base = Object.fromEntries(INITIAL_TRACKS.map((t) => [t.id, t]));
+    const deletedSet = new Set(loadStoredStringList(STORAGE_KEYS.deletedStarterTracks));
+    const starterTracks = (
+      isAndroidRuntime()
+        ? mapTrackPathsForAndroid(INITIAL_TRACKS, getAndroidDownloadPath())
+        : INITIAL_TRACKS
+    ).filter((t) => !deletedSet.has(t.id));
+    const base = Object.fromEntries(starterTracks.map((t) => [t.id, t]));
     const savedRefs = loadImportedTrackRefs();
     for (const ref of savedRefs) {
       base[ref.id] = ref;
     }
     return base;
   });
-  const [drives, setDrives] = useState<DriveInfo[]>(INITIAL_DRIVES);
-  const [playlists, setPlaylists] = useState<Playlist[]>(() =>
-    loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS)
+  const [drives, setDrives] = useState<DriveInfo[]>(() =>
+    isAndroidRuntime() ? buildAndroidDefaultDrives(getAndroidDownloadPath()) : INITIAL_DRIVES
   );
-  const [activePlaylistId, setActivePlaylistId] = useState<string>(
-    () =>
-      loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS)[0]?.id ?? INITIAL_PLAYLISTS[0].id
-  );
-  const [folders, setFolders] = useState<VirtualFolderNode[]>(() => {
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => {
+    const loaded = loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS);
     const savedRefs = loadImportedTrackRefs();
-    if (savedRefs.length === 0) return INITIAL_FOLDERS;
+    if (savedRefs.length === 0 || loaded.length === 0) return loaded;
+    // Ensure any restored imported tracks missing from all playlists are visible in the primary queue
+    const allInPlaylists = new Set(loaded.flatMap((pl) => pl.trackIds));
+    const orphanedImported = savedRefs.map((r) => r.id).filter((id) => !allInPlaylists.has(id));
+    if (orphanedImported.length === 0) return loaded;
+    return loaded.map((pl, idx) =>
+      idx === 0 ? { ...pl, trackIds: Array.from(new Set([...orphanedImported, ...pl.trackIds])) } : pl
+    );
+  });
+  const [activePlaylistId, setActivePlaylistId] = useState<string>(() => {
+    const stored = loadStoredString(STORAGE_KEYS.activePlaylistId, '');
+    const loaded = loadStoredArray(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS);
+    if (stored === LOVED_PLAYLIST_ID || loaded.some((p) => p.id === stored)) {
+      return stored;
+    }
+    return loaded[0]?.id ?? INITIAL_PLAYLISTS[0].id;
+  });
+  const [folders, setFolders] = useState<VirtualFolderNode[]>(() => {
+    const androidMode = isAndroidRuntime();
+    const deletedSet = new Set(loadStoredStringList(STORAGE_KEYS.deletedStarterTracks));
+    const activeStarterIds = INITIAL_TRACKS.map((t) => t.id).filter((id) => !deletedSet.has(id));
+    const baseFolders = androidMode
+      ? buildAndroidDefaultFolders(getAndroidDownloadPath(), activeStarterIds)
+      : INITIAL_FOLDERS;
+    const savedRefs = loadImportedTrackRefs();
+    if (savedRefs.length === 0) return baseFolders;
     const grouped = new Map<string, { label: string; path: string; driveId: string; ids: string[] }>();
     for (const ref of savedRefs) {
       const key = ref.album || 'Imported Music';
       const entry = grouped.get(key) ?? {
         label: key,
         path: ref.filePath.replace(/[^/\\]+$/, '').replace(/[\\/]+$/, '') || `/${key}`,
-        driveId: ref.driveId || 'drive-c',
+        driveId: androidMode ? 'drive-android-download' : ref.driveId || 'drive-c',
         ids: [],
       };
       entry.ids.push(ref.id);
@@ -202,14 +328,16 @@ export default function App() {
       trackIds: g.ids,
       isRealImport: true,
     }));
-    return [...INITIAL_FOLDERS, ...restoredNodes];
+    return [...baseFolders, ...restoredNodes];
   });
   const [stations, setStations] = useState<RadioStation[]>(() => {
+    const deletedSet = new Set(loadStoredStringList(STORAGE_KEYS.deletedStations));
+    const activeSeed = ALL_INITIAL_STATIONS.filter((s) => !deletedSet.has(s.id));
     const stored = sanitizeUniqueStations(
-      loadStoredArray(STORAGE_KEYS.stations, ALL_INITIAL_STATIONS)
-    );
-    // Merge all pre-loaded Broadcast + HAM stations cleanly without duplicates
-    const merged = deduplicateStations(ALL_INITIAL_STATIONS, stored);
+      loadStoredArray(STORAGE_KEYS.stations, activeSeed)
+    ).filter((s) => !deletedSet.has(s.id));
+    // Merge all non-deleted pre-loaded Broadcast + HAM stations cleanly without duplicates
+    const merged = deduplicateStations(activeSeed, stored);
     return sanitizeUniqueStations([...stored, ...merged.added]);
   });
 
@@ -222,55 +350,155 @@ export default function App() {
   stationsRef.current = stations;
   const tracksByIdRef = useRef(tracksById);
   tracksByIdRef.current = tracksById;
+  const enrichingTrackIdsRef = useRef<Set<string>>(new Set());
 
   // Appearance, 40 Color Themes, Transparent Player, Floating Window & Background Media
   const [appearance, setAppearance] = useState<AppearanceSettings>(() =>
     loadStoredObject(STORAGE_KEYS.appearance, DEFAULT_APPEARANCE)
   );
 
-  // Navigation & 4 borderless window size modes
+  // Navigation & 4 borderless window size modes (persisted across restarts)
   const [activeScreen, setActiveScreen] = useState<FeatureScreen>('player');
-  const [windowSize, setWindowSize] = useState<WindowSizeMode>('fullscreen');
+  const [windowSize, setWindowSize] = useState<WindowSizeMode>(() => {
+    const stored = loadStoredString(STORAGE_KEYS.windowSize, 'fullscreen');
+    return stored === 'fullscreen' || stored === 'studio' || stored === 'compact' || stored === 'widget'
+      ? stored
+      : 'fullscreen';
+  });
   const [rustModalOpen, setRustModalOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const [isFetchingCover, setIsFetchingCover] = useState(false);
   const [isImportingFiles, setIsImportingFiles] = useState(false);
 
-  // Android / mobile swipe-from-left primary menu state (hides primary nav until left-edge touch swipe)
+  // Automatic GitHub Actions & Releases updater state (https://github.com/gnygny/A-rison/actions)
+  const [installedVersion, setInstalledVersion] = useState<InstalledVersionState>(() =>
+    loadInstalledVersionState()
+  );
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isUpgrading, setIsUpgrading] = useState(false);
+  const [upgradeProgress, setUpgradeProgress] = useState<UpgradeProgressState | null>(null);
+  const [upgradeNotice, setUpgradeNotice] = useState('');
+
+  const installedVersionRef = useRef(installedVersion);
+  installedVersionRef.current = installedVersion;
+
+  const handleCheckForUpdates = useCallback(async (): Promise<UpdateCheckResult> => {
+    setIsCheckingUpdate(true);
+    try {
+      const res = await checkForGitHubUpdate(installedVersionRef.current);
+      setUpdateResult(res);
+      return res;
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  }, []);
+
+  const handlePerformUpgrade = useCallback(
+    async (target?: UpdateCheckResult) => {
+      const activeTarget = target ?? updateResult;
+      if (!activeTarget || isUpgrading) return;
+      setIsUpgrading(true);
+      setUpgradeNotice('');
+      setUpgradeProgress({ percent: 10, stage: 'Preparing upgrade...' });
+      try {
+        const outcome = await performTransparentUpgrade(activeTarget, (progress) => {
+          setUpgradeProgress(progress);
+        });
+        setInstalledVersion(outcome.nextState);
+        setUpgradeNotice(outcome.message);
+        setUpdateResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'up-to-date',
+                currentVersion: outcome.nextState.version,
+                updateAvailable: false,
+              }
+            : null
+        );
+      } finally {
+        setIsUpgrading(false);
+      }
+    },
+    [isUpgrading, updateResult]
+  );
+
+  // Automatic non-blocking background update check on launch
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdates();
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [handleCheckForUpdates]);
+
+  // Android / mobile two-stage swipe-from-left navigation:
+  // Double-menu screens (explorer, playlists, radio): Stage 0 (both hidden) -> Stage 1 (context vertical menu) -> Stage 2 (main vertical menu)
+  // Single-menu screens (player, equalizer, settings): Stage 0 (main hidden) -> Stage 2 (main vertical menu)
   const [isMobileNavMode, setIsMobileNavMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const isAndroidUa = /Android/i.test(navigator.userAgent);
     return window.innerWidth < 768 || (isAndroidUa && window.innerWidth < 1024);
   });
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileNavStage, setMobileNavStage] = useState<0 | 1 | 2>(0);
   const touchSwipeRef = useRef<{
     active: boolean;
     startX: number;
     startY: number;
-    mode: 'open' | 'close' | null;
+    mode: 'stage0' | 'stage1' | 'stage2' | null;
   }>({ active: false, startX: 0, startY: 0, mode: null });
+
+  const isDoubleMenuScreen =
+    activeScreen === 'explorer' || activeScreen === 'playlists' || activeScreen === 'radio';
+  const mobileContextMenuOpen = isMobileNavMode && isDoubleMenuScreen && mobileNavStage >= 1;
+  const mobileMainMenuOpen = isMobileNavMode && mobileNavStage === 2;
 
   useEffect(() => {
     const updateMobileMode = () => {
       const isAndroidUa = /Android/i.test(navigator.userAgent);
       const mobile = window.innerWidth < 768 || (isAndroidUa && window.innerWidth < 1024);
       setIsMobileNavMode(mobile);
-      if (!mobile) setMobileNavOpen(false);
+      if (!mobile) setMobileNavStage(0);
     };
     window.addEventListener('resize', updateMobileMode);
     return () => window.removeEventListener('resize', updateMobileMode);
   }, []);
 
-  // Playback state
-  const [currentTrackId, setCurrentTrackId] = useState<string | null>(INITIAL_TRACKS[0].id);
+  useEffect(() => {
+    setMobileNavStage(0);
+  }, [activeScreen]);
+
+  // Playback state (persisted across restarts)
+  const initialPlayback = useMemo(
+    () => loadStoredObject(STORAGE_KEYS.playback, DEFAULT_PLAYBACK_SETTINGS),
+    []
+  );
+  const initialEq = useMemo(() => {
+    const saved = loadStoredObject(STORAGE_KEYS.eq, DEFAULT_EQ_SETTINGS);
+    return {
+      ...saved,
+      bands: Array.isArray(saved.bands) && saved.bands.length === DEFAULT_EQ_BANDS.length
+        ? saved.bands
+        : DEFAULT_EQ_BANDS,
+    };
+  }, []);
+
+  const [currentTrackId, setCurrentTrackId] = useState<string | null>(() => {
+    const savedId = loadStoredString(STORAGE_KEYS.currentTrackId, '');
+    if (savedId && tracksById[savedId]) return savedId;
+    return Object.keys(tracksById)[0] ?? null;
+  });
   const [activeRadioId, setActiveRadioId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(INITIAL_TRACKS[0].duration);
-  const [volume, setVolume] = useState(0.78);
-  const [muted, setMuted] = useState(false);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeat, setRepeat] = useState(false);
+  const [duration, setDuration] = useState<number>(() => {
+    const savedId = loadStoredString(STORAGE_KEYS.currentTrackId, '');
+    const initial = (savedId && tracksById[savedId]) || Object.values(tracksById)[0];
+    return initial?.duration ?? 0;
+  });
+  const [volume, setVolume] = useState<number>(initialPlayback.volume);
+  const [muted, setMuted] = useState<boolean>(initialPlayback.muted);
+  const [shuffle, setShuffle] = useState<boolean>(initialPlayback.shuffle);
+  const [repeat, setRepeat] = useState<boolean>(initialPlayback.repeat);
   const [autoGainEnabled, setAutoGainEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem(STORAGE_KEYS.autoGain) === 'true';
@@ -280,14 +508,10 @@ export default function App() {
   });
   const [statusNote, setStatusNote] = useState('');
 
-  // Auto-DJ state
-  const [autoDj, setAutoDj] = useState<AutoDjConfig>({
-    enabled: true,
-    beatSync: true,
-    crossfadeSeconds: 6,
-    curve: 'bass-swap',
-    autoTriggerRemainingSec: 7,
-  });
+  // Auto-DJ state (persisted across restarts)
+  const [autoDj, setAutoDj] = useState<AutoDjConfig>(() =>
+    loadStoredObject(STORAGE_KEYS.autoDj, DEFAULT_AUTO_DJ)
+  );
   const [deckTelemetry, setDeckTelemetry] = useState<DeckTelemetry>({
     activeDeck: 'A',
     isTransitioning: false,
@@ -296,15 +520,15 @@ export default function App() {
     incomingTrackId: null,
   });
 
-  // Equalizer & Optional Modulation / Spatial DSP state
-  const [eqBands, setEqBands] = useState<EqBand[]>(DEFAULT_EQ_BANDS);
-  const [activePresetId, setActivePresetId] = useState<string>('flat');
-  const [preamp, setPreamp] = useState(0);
-  const [qFactor, setQFactor] = useState(1.4);
-  const [stereoWidth, setStereoWidth] = useState(100);
-  const [subHarmonic, setSubHarmonic] = useState(0);
-  const [limiterDb, setLimiterDb] = useState(-1);
-  const [eqBypass, setEqBypass] = useState(false);
+  // Equalizer & Optional Modulation / Spatial DSP state (persisted across restarts)
+  const [eqBands, setEqBands] = useState<EqBand[]>(initialEq.bands);
+  const [activePresetId, setActivePresetId] = useState<string>(initialEq.activePresetId);
+  const [preamp, setPreamp] = useState<number>(initialEq.preamp);
+  const [qFactor, setQFactor] = useState<number>(initialEq.qFactor);
+  const [stereoWidth, setStereoWidth] = useState<number>(initialEq.stereoWidth);
+  const [subHarmonic, setSubHarmonic] = useState<number>(initialEq.subHarmonic);
+  const [limiterDb, setLimiterDb] = useState<number>(initialEq.limiterDb);
+  const [eqBypass, setEqBypass] = useState<boolean>(initialEq.bypass);
   const [dspEffects, setDspEffects] = useState<DspEffectsConfig>(() =>
     loadStoredObject(STORAGE_KEYS.dspFx, DEFAULT_DSP_EFFECTS)
   );
@@ -349,7 +573,7 @@ export default function App() {
     }
   }, [activeTheme, appearance.transparentPlayer, appearance.chassisOpacity]);
 
-  // Persist playlists, appearance & DSP FX (radio stations are encrypted in the .sonor-pq vault)
+  // Persist ALL user settings, playlists, active track, EQ, Auto-DJ, and explicit deletions across restarts
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.playlists, JSON.stringify(playlists));
@@ -357,6 +581,89 @@ export default function App() {
       // ignore storage quota
     }
   }, [playlists]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.activePlaylistId, activePlaylistId);
+    } catch {
+      // ignore storage quota
+    }
+  }, [activePlaylistId]);
+
+  useEffect(() => {
+    try {
+      if (currentTrackId) {
+        localStorage.setItem(STORAGE_KEYS.currentTrackId, currentTrackId);
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.currentTrackId);
+      }
+    } catch {
+      // ignore storage quota
+    }
+  }, [currentTrackId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.windowSize, windowSize);
+    } catch {
+      // ignore storage quota
+    }
+  }, [windowSize]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.playback,
+        JSON.stringify({ volume, muted, shuffle, repeat })
+      );
+    } catch {
+      // ignore storage quota
+    }
+  }, [volume, muted, shuffle, repeat]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.autoDj, JSON.stringify(autoDj));
+    } catch {
+      // ignore storage quota
+    }
+  }, [autoDj]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.eq,
+        JSON.stringify({
+          bands: eqBands,
+          activePresetId,
+          preamp,
+          qFactor,
+          stereoWidth,
+          subHarmonic,
+          limiterDb,
+          bypass: eqBypass,
+        })
+      );
+    } catch {
+      // ignore storage quota
+    }
+  }, [eqBands, activePresetId, preamp, qFactor, stereoWidth, subHarmonic, limiterDb, eqBypass]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.deletedStarterTracks, JSON.stringify(deletedStarterTrackIds));
+    } catch {
+      // ignore storage quota
+    }
+  }, [deletedStarterTrackIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.deletedStations, JSON.stringify(deletedStationIds));
+    } catch {
+      // ignore storage quota
+    }
+  }, [deletedStationIds]);
 
   useEffect(() => {
     try {
@@ -386,6 +693,58 @@ export default function App() {
     }
   }, [autoGainEnabled]);
 
+  // Hydrate full persisted tracks & high-resolution cached covers from IndexedDB on startup
+  useEffect(() => {
+    let active = true;
+    const hydrateIdbLibrary = async () => {
+      const { tracks: idbTracks, coversById } = await loadLibrarySnapshotFromIdb();
+      if (!active) return;
+      if (idbTracks.length === 0 && Object.keys(coversById).length === 0) return;
+
+      const restoredTrackIds: string[] = [];
+      setTracksById((prev) => {
+        const next = { ...prev };
+        for (const t of idbTracks) {
+          const coverHit = coversById[t.id];
+          const existing = next[t.id];
+          next[t.id] = {
+            ...t,
+            ...(existing ?? {}),
+            coverUrl: existing?.coverUrl || coverHit?.coverUrl || t.coverUrl,
+            coverSource: existing?.coverSource || coverHit?.coverSource || t.coverSource,
+          };
+          restoredTrackIds.push(t.id);
+        }
+        for (const [id, coverHit] of Object.entries(coversById)) {
+          if (next[id] && !next[id].coverUrl) {
+            next[id] = {
+              ...next[id],
+              coverUrl: coverHit.coverUrl,
+              coverSource: next[id].coverSource || coverHit.coverSource,
+            };
+          }
+        }
+        return next;
+      });
+
+      if (restoredTrackIds.length > 0) {
+        setPlaylists((prev) => {
+          if (prev.length === 0) return prev;
+          const allExisting = new Set(prev.flatMap((pl) => pl.trackIds));
+          const missing = restoredTrackIds.filter((id) => !allExisting.has(id));
+          if (missing.length === 0) return prev;
+          return prev.map((pl, idx) =>
+            idx === 0 ? { ...pl, trackIds: Array.from(new Set([...missing, ...pl.trackIds])) } : pl
+          );
+        });
+      }
+    };
+    void hydrateIdbLibrary();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Hydrate Loved Tracks & Radio Stations from the quantum-resistant encrypted vault on startup
   useEffect(() => {
     let active = true;
@@ -411,9 +770,14 @@ export default function App() {
           });
         }
         if (Array.isArray(payload.radioStations) && payload.radioStations.length > 0) {
-          const restored = sanitizeUniqueStations(payload.radioStations);
-          const mergedAll = deduplicateStations(ALL_INITIAL_STATIONS, restored);
-          const mergedHam = deduplicateStations(INITIAL_HAM_STATIONS, [...restored, ...mergedAll.added]);
+          const deletedSet = new Set(deletedStationIdsRef.current);
+          const restored = sanitizeUniqueStations(payload.radioStations).filter(
+            (s) => !deletedSet.has(s.id)
+          );
+          const activeSeed = ALL_INITIAL_STATIONS.filter((s) => !deletedSet.has(s.id));
+          const activeHam = INITIAL_HAM_STATIONS.filter((s) => !deletedSet.has(s.id));
+          const mergedAll = deduplicateStations(activeSeed, restored);
+          const mergedHam = deduplicateStations(activeHam, [...restored, ...mergedAll.added]);
           setStations(sanitizeUniqueStations([...restored, ...mergedAll.added, ...mergedHam.added]));
         }
       } catch {
@@ -437,10 +801,12 @@ export default function App() {
       try {
         const result = await fetchRadioBrowserStations(60);
         if (!active || result.stations.length === 0) return;
-        const previewDedup = deduplicateStations(result.stations, stationsRef.current);
+        const deletedSet = new Set(deletedStationIdsRef.current);
+        const candidates = result.stations.filter((s) => !deletedSet.has(s.id));
+        const previewDedup = deduplicateStations(candidates, stationsRef.current);
         if (previewDedup.added.length > 0) {
           setStations((prev) => {
-            const dedup = deduplicateStations(result.stations, prev);
+            const dedup = deduplicateStations(candidates, prev);
             if (dedup.added.length === 0) return prev;
             return sanitizeUniqueStations([...prev, ...dedup.added]);
           });
@@ -537,8 +903,42 @@ export default function App() {
     saveImportedTrackRefs(Object.values(tracksById));
   }, [tracksById]);
 
-  // Probe real OS drives when running inside the native Rust desktop shell
+  // Sync injected Android default Download folder path if WebView fires aerison-android-ready after mount
   useEffect(() => {
+    const handleAndroidReady = () => {
+      const dlPath = getAndroidDownloadPath();
+      setIsAndroidApp(true);
+      setAndroidDownloadPath(dlPath);
+      setDrives(buildAndroidDefaultDrives(dlPath));
+      setFolders((prev) => {
+        const realImports = prev
+          .filter((f) => f.isRealImport)
+          .map((f) => ({ ...f, driveId: 'drive-android-download' }));
+        return [
+          ...buildAndroidDefaultFolders(
+            dlPath,
+            INITIAL_TRACKS.map((t) => t.id)
+          ),
+          ...realImports,
+        ];
+      });
+      setTracksById((prev) => {
+        const remapped = mapTrackPathsForAndroid(
+          Object.values(prev).filter((t) => !t.isLocalImport),
+          dlPath
+        );
+        const next = { ...prev };
+        for (const t of remapped) next[t.id] = t;
+        return next;
+      });
+    };
+    window.addEventListener('aerison-android-ready', handleAndroidReady);
+    return () => window.removeEventListener('aerison-android-ready', handleAndroidReady);
+  }, []);
+
+  // Probe real OS drives when running inside the native Rust desktop shell (skip on Android)
+  useEffect(() => {
+    if (isAndroidApp) return;
     let active = true;
     const loadDrives = async () => {
       const native = await fetchNativeDrives();
@@ -549,15 +949,21 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [isAndroidApp]);
 
   // Remove tracks strictly from the player & playlists (NEVER deletes any audio files on any drive)
   const handleRemoveTracksFromPlayer = useCallback(
     (trackIds: string[], customNote?: string) => {
       if (trackIds.length === 0) return;
       const removeSet = new Set(trackIds);
+      const starterIdSet = new Set(INITIAL_TRACKS.map((t) => t.id));
+      const deletedStarters = trackIds.filter((id) => starterIdSet.has(id));
+      if (deletedStarters.length > 0) {
+        setDeletedStarterTrackIds((prev) => Array.from(new Set([...prev, ...deletedStarters])));
+      }
 
-      // Release stored browser handle references cleanly (never touches the underlying disk file)
+      // Release stored browser handle references & cached covers cleanly (never touches the underlying disk file)
+      void deleteTrackCoversFromIdb(trackIds);
       for (const id of trackIds) {
         const trk = tracksByIdRef.current[id];
         if (trk?.fileHandleKey) {
@@ -608,49 +1014,91 @@ export default function App() {
     [activePlaylist?.trackIds, currentTrackId, lovedTrackIds, playlists]
   );
 
-  // Check accessibility of all imported local tracks and automatically remove any that are no longer accessible
-  const verifyAndPruneInaccessibleTracks = useCallback(async (): Promise<{ removedCount: number }> => {
-    const locals = Object.values(tracksByIdRef.current).filter((t) => t.isLocalImport);
-    if (locals.length === 0) return { removedCount: 0 };
+  // Non-destructive refresh: keeps all user-imported tracks intact until explicitly deleted by the user
+  const handleRefreshLibrary = useCallback(async (): Promise<{ removedCount: number }> => {
+    return { removedCount: 0 };
+  }, []);
 
-    const missingIds: string[] = [];
-    for (const trk of locals) {
-      const ok = await verifyTrackAccessibility(trk);
-      if (!ok) missingIds.push(trk.id);
+  // Extract embedded metadata & cover art for native/local tracks (used when clicking a file in File System Explorer or importing native folders)
+  const enrichTrackMetadataAndCover = useCallback(async (track: Track): Promise<Track> => {
+    if (!track.isLocalImport) return track;
+    if (track.coverUrl && track.coverSource) return track;
+    if (enrichingTrackIdsRef.current.has(track.id)) return track;
+
+    enrichingTrackIdsRef.current.add(track.id);
+    try {
+      const fileName =
+        track.filePath.split(/[\\/]/).filter(Boolean).pop() || `${track.title}.${track.format.toLowerCase()}`;
+      let resolvedMedia = null;
+
+      if (track.fileHandleKey) {
+        const handle = await getFileHandleRef(track.fileHandleKey);
+        if (handle) {
+          try {
+            const file = await handle.getFile();
+            resolvedMedia = await resolveTrackMetadataAndCover(file, track.title, track.artist);
+          } catch {
+            // fall through to URL extraction
+          }
+        }
+      }
+
+      if (!resolvedMedia && (track.sourceUrl || track.nativePath)) {
+        const mediaUrl =
+          track.sourceUrl || `/api/fs/stream?path=${encodeURIComponent(track.nativePath!)}`;
+        resolvedMedia = await resolveTrackMetadataAndCoverFromUrl(
+          mediaUrl,
+          fileName,
+          track.title,
+          track.artist
+        );
+      }
+
+      if (!resolvedMedia) return track;
+
+      const updated: Track = {
+        ...(tracksByIdRef.current[track.id] ?? track),
+        title: resolvedMedia.metadata.title || track.title,
+        artist: resolvedMedia.metadata.artist || track.artist,
+        album: resolvedMedia.metadata.album || track.album,
+        style: resolvedMedia.metadata.style || track.style,
+        bpm: resolvedMedia.metadata.bpm ?? track.bpm,
+        coverUrl: resolvedMedia.coverUrl,
+        coverSource: resolvedMedia.coverSource,
+      };
+      setTracksById((prev) => ({ ...prev, [track.id]: updated }));
+      return updated;
+    } finally {
+      enrichingTrackIdsRef.current.delete(track.id);
     }
-
-    if (missingIds.length > 0) {
-      handleRemoveTracksFromPlayer(
-        missingIds,
-        `Removed ${missingIds.length} inaccessible local file(s) from player`
-      );
-    }
-    return { removedCount: missingIds.length };
-  }, [handleRemoveTracksFromPlayer]);
-
-  // Verify imported track references on startup (auto-remove files no longer accessible on disk)
-  const initialAccessibilityCheckedRef = useRef(false);
-  useEffect(() => {
-    if (!pqHydrated || initialAccessibilityCheckedRef.current) return;
-    initialAccessibilityCheckedRef.current = true;
-    void verifyAndPruneInaccessibleTracks();
-  }, [pqHydrated, verifyAndPruneInaccessibleTracks]);
+  }, []);
 
   const playTrackNow = useCallback(
     async (track: Track) => {
-      let playableTrack = track;
-      if (track.isLocalImport) {
-        const resolvedUrl = await resolveTrackSourceForPlayback(track);
+      // Ensure the track is always registered in tracksById so the Player shows its info & cover
+      const existing = tracksByIdRef.current[track.id];
+      let playableTrack: Track = existing ? { ...track, ...existing } : track;
+      if (!existing) {
+        setTracksById((prev) => ({ ...prev, [playableTrack.id]: playableTrack }));
+      }
+
+      if (playableTrack.isLocalImport) {
+        const resolvedUrl = await resolveTrackSourceForPlayback(playableTrack);
         if (!resolvedUrl) {
-          handleRemoveTracksFromPlayer(
-            [track.id],
-            `Removed "${track.title}" — file is no longer accessible on drive`
+          // NEVER auto-delete the track: keep it in Player & Playlists until explicitly deleted by user
+          setActiveRadioId(null);
+          setCurrentTrackId(playableTrack.id);
+          setDuration(playableTrack.duration);
+          setCurrentTime(0);
+          setIsPlaying(false);
+          setStatusNote(
+            `"${playableTrack.title}" is kept in your library — reconnect its drive or re-select the file to play`
           );
           return;
         }
-        if (resolvedUrl !== track.sourceUrl) {
-          playableTrack = { ...track, sourceUrl: resolvedUrl };
-          setTracksById((prev) => ({ ...prev, [track.id]: playableTrack }));
+        if (resolvedUrl !== playableTrack.sourceUrl) {
+          playableTrack = { ...playableTrack, sourceUrl: resolvedUrl };
+          setTracksById((prev) => ({ ...prev, [playableTrack.id]: playableTrack }));
         }
       }
 
@@ -662,8 +1110,13 @@ export default function App() {
       setStatusNote('');
       autoTriggeredForRef.current = null;
       await engineRef.current?.playTrack(playableTrack, 0);
+
+      // Extract embedded metadata & cover art for local/native files that haven't been analyzed yet
+      if (playableTrack.isLocalImport && (!playableTrack.coverUrl || !playableTrack.coverSource)) {
+        void enrichTrackMetadataAndCover(playableTrack);
+      }
     },
-    [handleRemoveTracksFromPlayer]
+    [enrichTrackMetadataAndCover]
   );
 
   const triggerAutoDjBlend = useCallback(async (target: Track) => {
@@ -690,7 +1143,25 @@ export default function App() {
     const engine = new SonorAudioEngine({
       onTimeUpdate: (ct, dur) => {
         setCurrentTime(ct);
-        if (dur > 0) setDuration(dur);
+        if (dur > 0) {
+          setDuration(dur);
+          const cur = currentTrackRef.current;
+          if (cur && cur.isLocalImport && Math.abs(cur.duration - Math.round(dur)) >= 2) {
+            const roundedDur = Math.round(dur);
+            const computedKbps =
+              cur.fileSizeBytes && roundedDur > 1
+                ? Math.max(64, Math.round((cur.fileSizeBytes * 8) / (roundedDur * 1000)))
+                : cur.bitrateKbps;
+            setTracksById((prev) => {
+              const latest = prev[cur.id];
+              if (!latest || Math.abs(latest.duration - roundedDur) < 2) return prev;
+              return {
+                ...prev,
+                [cur.id]: { ...latest, duration: roundedDur, bitrateKbps: computedKbps },
+              };
+            });
+          }
+        }
 
         // Automatic beat-aware DJ crossfade near end of track
         const cur = currentTrackRef.current;
@@ -809,6 +1280,20 @@ export default function App() {
     if (target) void playTrackNow(target);
   };
 
+  const handleToggleTrackPlay = useCallback(
+    async (track: Track) => {
+      if (!activeRadioId && currentTrackId === track.id && isPlaying) {
+        engineRef.current?.stop();
+        setIsPlaying(false);
+        setCurrentTime(0);
+        setStatusNote(`Stopped "${track.title}"`);
+        return;
+      }
+      await playTrackNow(track);
+    },
+    [activeRadioId, currentTrackId, isPlaying, playTrackNow]
+  );
+
   const handlePlayRadio = async (station: RadioStation) => {
     if (activeRadioId === station.id && isPlaying) {
       engineRef.current?.stop();
@@ -823,33 +1308,7 @@ export default function App() {
     await engineRef.current?.playRadioStation(station);
   };
 
-  const handleFetchCoverOnline = useCallback(async (track: Track) => {
-    setIsFetchingCover(true);
-    setStatusNote(`Searching online cover art for "${track.title}"...`);
-    const foundUrl = await fetchCoverArtOnline(track.title, track.artist, track.album);
-    setIsFetchingCover(false);
-    if (foundUrl) {
-      const cacheKey = buildCoverCacheKey(track.title, track.artist, track.album);
-      if (cacheKey) setCachedCover(cacheKey, foundUrl, 'internet');
-      setTracksById((prev) => ({
-        ...prev,
-        [track.id]: { ...prev[track.id], coverUrl: foundUrl, coverSource: 'internet' },
-      }));
-      setStatusNote(`Updated & cached cover art from internet for "${track.title}"`);
-    } else {
-      setTracksById((prev) => {
-        const existing = prev[track.id];
-        if (!existing || (existing.coverUrl && existing.coverSource !== 'neutral')) return prev;
-        return {
-          ...prev,
-          [track.id]: { ...existing, coverUrl: NEUTRAL_COVER_DATA_URI, coverSource: 'neutral' },
-        };
-      });
-      setStatusNote(`No online artwork found for "${track.title}" — using neutral cover`);
-    }
-  }, []);
-
-  // Lightweight reference-only track import (used by native Rust drive scanning)
+  // Lightweight reference-only track import (ensures imported files ALWAYS show in Player TRACK BROWSER & QUEUE)
   const handleImportTrackReferences = useCallback(
     (refs: Track[], folderLabel: string, folderPath: string, driveId?: string) => {
       if (refs.length === 0) return;
@@ -862,13 +1321,31 @@ export default function App() {
       });
 
       const newIds = refs.map((t) => t.id);
-      setPlaylists((prev) =>
-        prev.map((pl) =>
-          pl.id === activePlaylistId
-            ? { ...pl, trackIds: Array.from(new Set([...pl.trackIds, ...newIds])) }
+      setPlaylists((prev) => {
+        const targetId =
+          activePlaylistId === LOVED_PLAYLIST_ID || !prev.some((pl) => pl.id === activePlaylistId)
+            ? prev[0]?.id
+            : activePlaylistId;
+        if (!targetId) {
+          return [
+            {
+              id: `pl-imported-${Date.now()}`,
+              name: 'Imported Queue',
+              description: 'Imported audio files',
+              createdAt: new Date().toISOString().slice(0, 10),
+              trackIds: Array.from(new Set(newIds)),
+            },
+          ];
+        }
+        return prev.map((pl) =>
+          pl.id === targetId
+            ? { ...pl, trackIds: Array.from(new Set([...newIds, ...pl.trackIds])) }
             : pl
-        )
-      );
+        );
+      });
+      if (activePlaylistId === LOVED_PLAYLIST_ID && playlists[0]) {
+        setActivePlaylistId(playlists[0].id);
+      }
 
       setFolders((prev) => {
         const existingIdx = prev.findIndex((f) => f.path === folderPath && f.isRealImport);
@@ -883,18 +1360,60 @@ export default function App() {
           id: `dir-imp-${Date.now()}`,
           name: folderLabel,
           path: folderPath,
-          driveId: driveId ?? 'drive-c',
+          driveId: driveId ?? (isAndroidApp ? 'drive-android-download' : 'drive-c'),
           trackIds: newIds,
           isRealImport: true,
         };
         return [...prev, mountNode];
       });
 
+      // Background metadata & cover resolution for native imports that don't have cover art yet
+      const needsEnrich = refs.filter((t) => t.isLocalImport && (!t.coverUrl || !t.coverSource));
+      if (needsEnrich.length > 0) {
+        void (async () => {
+          for (const trk of needsEnrich.slice(0, 24)) {
+            await enrichTrackMetadataAndCover(trk);
+          }
+        })();
+      }
+
       setStatusNote(
         `Indexed ${refs.length} audio ref(s) from "${folderLabel}" (lightweight reference · drive files untouched)`
       );
     },
-    [activePlaylistId]
+    [activePlaylistId, enrichTrackMetadataAndCover, isAndroidApp, playlists]
+  );
+
+  // Select and play a file directly from File System Explorer DIRECTORY CONTENTS:
+  // keeps it in the player queue, switches to Player, extracts its info & cover, and plays it
+  const handlePlayFromExplorer = useCallback(
+    async (trk: Track) => {
+      setTracksById((prev) => ({
+        ...prev,
+        [trk.id]: prev[trk.id] ? { ...trk, ...prev[trk.id] } : trk,
+      }));
+      setPlaylists((prev) => {
+        const targetId =
+          activePlaylistId === LOVED_PLAYLIST_ID || !prev.some((pl) => pl.id === activePlaylistId)
+            ? prev[0]?.id
+            : activePlaylistId;
+        if (!targetId) return prev;
+        return prev.map((pl) =>
+          pl.id === targetId
+            ? {
+                ...pl,
+                trackIds: pl.trackIds.includes(trk.id) ? pl.trackIds : [trk.id, ...pl.trackIds],
+              }
+            : pl
+        );
+      });
+      if (activePlaylistId === LOVED_PLAYLIST_ID && playlists[0]) {
+        setActivePlaylistId(playlists[0].id);
+      }
+      setActiveScreen('player');
+      await playTrackNow(trk);
+    },
+    [activePlaylistId, playTrackNow, playlists]
   );
 
   // Drag-and-drop & File System Folder Import:
@@ -949,12 +1468,13 @@ export default function App() {
               ? await analyzeDroppedAudioFile(file)
               : null;
 
+          const defaultDriveId = isAndroidApp ? 'drive-android-download' : 'drive-c';
           const baseRef = buildLightweightTrackRef({
             fileName: file.name,
-            filePath: normalizedPath,
+            filePath: isAndroidApp ? `${androidDownloadPath.replace(/\/+$/, '')}${normalizedPath}` : normalizedPath,
             fileSizeBytes: file.size,
             folderLabel,
-            driveId: options?.driveId ?? 'drive-c',
+            driveId: options?.driveId ?? defaultDriveId,
             fileHandleKey: handleKey,
             sourceUrl: objectUrl,
           });
@@ -993,11 +1513,12 @@ export default function App() {
           return { addedCount: 0, skippedNonAudio };
         }
 
+        const defaultDriveId = isAndroidApp ? 'drive-android-download' : 'drive-c';
         handleImportTrackReferences(
           newTracks,
           folderLabel,
-          `/${folderLabel}`,
-          options?.driveId ?? 'drive-c'
+          isAndroidApp ? `${androidDownloadPath.replace(/\/+$/, '')}/${folderLabel}` : `/${folderLabel}`,
+          options?.driveId ?? defaultDriveId
         );
 
         const coverHint =
@@ -1016,7 +1537,7 @@ export default function App() {
         setIsImportingFiles(false);
       }
     },
-    [handleImportTrackReferences]
+    [androidDownloadPath, handleImportTrackReferences, isAndroidApp]
   );
 
   const handleGlobalDrop = async (e: React.DragEvent<HTMLDivElement>) => {
@@ -1169,13 +1690,18 @@ export default function App() {
   }, []);
 
   const handleImportTrackIdsToPlaylist = (ids: string[]) => {
-    setPlaylists((prev) =>
-      prev.map((pl) => {
-        if (pl.id !== activePlaylistId) return pl;
-        const merged = Array.from(new Set([...pl.trackIds, ...ids]));
+    setPlaylists((prev) => {
+      const targetId =
+        activePlaylistId === LOVED_PLAYLIST_ID || !prev.some((pl) => pl.id === activePlaylistId)
+          ? prev[0]?.id
+          : activePlaylistId;
+      if (!targetId) return prev;
+      return prev.map((pl) => {
+        if (pl.id !== targetId) return pl;
+        const merged = Array.from(new Set([...ids, ...pl.trackIds]));
         return { ...pl, trackIds: merged };
-      })
-    );
+      });
+    });
   };
 
   // EQ operations
@@ -1325,25 +1851,31 @@ export default function App() {
   const handleWorkspaceTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!isMobileNavMode || e.touches.length !== 1) return;
     const touch = e.touches[0];
-    if (!mobileNavOpen) {
+    if (mobileNavStage === 0) {
       const target = e.target as HTMLElement | null;
       const isInteractiveCanvas = Boolean(target?.closest('canvas'));
-      // Allow swiping right from the left edge (or across the second left bar on double-menu screens)
       const edgeZonePx = isInteractiveCanvas ? 28 : 72;
       if (touch.clientX <= edgeZonePx) {
         touchSwipeRef.current = {
           active: true,
           startX: touch.clientX,
           startY: touch.clientY,
-          mode: 'open',
+          mode: 'stage0',
         };
       }
+    } else if (mobileNavStage === 1) {
+      touchSwipeRef.current = {
+        active: true,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        mode: 'stage1',
+      };
     } else {
       touchSwipeRef.current = {
         active: true,
         startX: touch.clientX,
         startY: touch.clientY,
-        mode: 'close',
+        mode: 'stage2',
       };
     }
   };
@@ -1359,17 +1891,40 @@ export default function App() {
       state.active = false;
       return;
     }
-    if (state.mode === 'open' && dx >= 42 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-      setMobileNavOpen(true);
+    const isHorizontal = Math.abs(dx) > Math.abs(dy) * 1.2;
+    if (state.mode === 'stage0' && dx >= 42 && isHorizontal) {
+      // 1st swipe from left: open contextual menu on Explorer/Playlist/Radio, or main rail on Player/Settings/Equalizer
+      setMobileNavStage(isDoubleMenuScreen ? 1 : 2);
       state.active = false;
-    } else if (state.mode === 'close' && dx <= -40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-      setMobileNavOpen(false);
+    } else if (state.mode === 'stage1' && isHorizontal) {
+      if (dx >= 42 && state.startX <= 160) {
+        // 2nd swipe from left: reveal main vertical menu
+        setMobileNavStage(2);
+        state.active = false;
+      } else if (dx <= -40) {
+        // Swipe left: hide contextual vertical menu
+        setMobileNavStage(0);
+        state.active = false;
+      }
+    } else if (state.mode === 'stage2' && dx <= -40 && isHorizontal) {
+      // Swipe left: step back to contextual menu on double-menu screens or hide on single-menu screens
+      setMobileNavStage(isDoubleMenuScreen ? 1 : 0);
       state.active = false;
     }
   };
 
   const handleWorkspaceTouchEnd = () => {
     touchSwipeRef.current.active = false;
+  };
+
+  const handleMobileHintButtonClick = () => {
+    if (mobileNavStage === 0) {
+      setMobileNavStage(isDoubleMenuScreen ? 1 : 2);
+    } else if (mobileNavStage === 1) {
+      setMobileNavStage(2);
+    } else {
+      setMobileNavStage(0);
+    }
   };
 
   const activeScreenIndex = Math.max(0, SCREENS.findIndex((s) => s.id === activeScreen));
@@ -1380,7 +1935,16 @@ export default function App() {
       data-theme-id={appearance.themeId}
       data-transparent={appearance.transparentPlayer ? 'true' : 'false'}
       data-floating={appearance.floatingWindow ? 'true' : 'false'}
-      data-mobile-nav={isMobileNavMode ? (mobileNavOpen ? 'open' : 'hidden') : 'desktop'}
+      data-mobile-nav={
+        isMobileNavMode
+          ? mobileNavStage === 2
+            ? 'open'
+            : mobileNavStage === 1
+              ? 'context'
+              : 'hidden'
+          : 'desktop'
+      }
+      data-mobile-nav-stage={isMobileNavMode ? String(mobileNavStage) : 'desktop'}
       onDragOver={(e) => {
         e.preventDefault();
         if (e.dataTransfer.types.includes('Files')) setIsDraggingFiles(true);
@@ -1641,70 +2205,96 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Android/Mobile swipe-menu indicator vs Desktop 4-Window-Size Switcher */}
-              {isMobileNavMode ? (
-                <button
-                  type="button"
-                  data-testid="mobile-swipe-hint-btn"
-                  aria-label={mobileNavOpen ? 'Close navigation menu' : 'Swipe from left or tap to open menu'}
-                  onClick={() => setMobileNavOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-1 font-mono-tabular text-[10px] text-[var(--ink-muted)] active:border-[var(--signal)] active:text-[var(--signal)] cursor-pointer"
-                >
-                  <span>{mobileNavOpen ? '← Hide Menu' : 'Swipe → Menu'}</span>
-                </button>
-              ) : (
-                <div className="flex items-center gap-1" role="group" aria-label="Player window size">
-                  {(
-                    [
-                      { id: 'fullscreen', label: 'Full Screen', Icon: KubaiIcons.SizeFull },
-                      { id: 'studio', label: 'Studio Deck', Icon: KubaiIcons.SizeStudio },
-                      { id: 'compact', label: 'Compact Rack', Icon: KubaiIcons.SizeCompact },
-                      { id: 'widget', label: 'Micro Widget', Icon: KubaiIcons.SizeWidget },
-                    ] as const
-                  ).map(({ id, label, Icon }) => (
-                    <button
-                      key={id}
-                      type="button"
-                      aria-label={`Resize window to ${label}`}
-                      title={label}
-                      onClick={() => setWindowSize(id)}
-                      className={`inline-flex h-8 w-8 items-center justify-center border transition-colors cursor-pointer ${
-                        windowSize === id
-                          ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
-                          : 'border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)]'
-                      }`}
-                    >
-                      <Icon size={16} />
-                    </button>
-                  ))}
-                  {isNativeDesktop && (
-                    <>
-                      <div className="mx-1 h-4 w-px bg-[var(--hairline)]" />
+              {/* Automatic GitHub Update proposal chip + Android swipe-menu / Desktop Window Switcher */}
+              <div className="flex items-center gap-2">
+                {updateResult?.updateAvailable && (
+                  <button
+                    type="button"
+                    data-testid="header-update-proposal-btn"
+                    onClick={() => setRustModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 border border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] px-2 py-1 font-mono-tabular text-[10px] font-medium text-[var(--signal)] hover:bg-[rgba(var(--signal-rgb),0.24)] transition-colors cursor-pointer"
+                  >
+                    <KubaiIcons.Refresh size={11} />
+                    <span>Upgrade {updateResult.latestVersion}</span>
+                  </button>
+                )}
+
+                {isMobileNavMode ? (
+                  <button
+                    type="button"
+                    data-testid="mobile-swipe-hint-btn"
+                    aria-label={
+                      mobileNavStage === 2
+                        ? 'Close navigation menus'
+                        : mobileNavStage === 1
+                          ? 'Swipe from left again or tap to open main menu'
+                          : 'Swipe from left or tap to open menu'
+                    }
+                    onClick={handleMobileHintButtonClick}
+                    className="inline-flex items-center gap-1.5 border border-[var(--hairline)] bg-[var(--well-bg)] px-2 py-1 font-mono-tabular text-[10px] text-[var(--ink-muted)] active:border-[var(--signal)] active:text-[var(--signal)] cursor-pointer"
+                  >
+                    <span>
+                      {mobileNavStage === 2
+                        ? '← Hide Menu'
+                        : mobileNavStage === 1
+                          ? 'Swipe → Main'
+                          : 'Swipe → Menu'}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1" role="group" aria-label="Player window size">
+                    {(
+                      [
+                        { id: 'fullscreen', label: 'Full Screen', Icon: KubaiIcons.SizeFull },
+                        { id: 'studio', label: 'Studio Deck', Icon: KubaiIcons.SizeStudio },
+                        { id: 'compact', label: 'Compact Rack', Icon: KubaiIcons.SizeCompact },
+                        { id: 'widget', label: 'Micro Widget', Icon: KubaiIcons.SizeWidget },
+                      ] as const
+                    ).map(({ id, label, Icon }) => (
                       <button
+                        key={id}
                         type="button"
-                        aria-label="Minimize window"
-                        title="Minimize"
-                        onClick={() => postNativeIpc('window:minimize')}
-                        className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] cursor-pointer"
+                        aria-label={`Resize window to ${label}`}
+                        title={label}
+                        onClick={() => setWindowSize(id)}
+                        className={`inline-flex h-8 w-8 items-center justify-center border transition-colors cursor-pointer ${
+                          windowSize === id
+                            ? 'border-[var(--signal)] bg-[rgba(var(--signal-rgb),0.14)] text-[var(--signal)]'
+                            : 'border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)]'
+                        }`}
                       >
-                        <KubaiIcons.Minus size={15} />
+                        <Icon size={16} />
                       </button>
-                      <button
-                        type="button"
-                        aria-label="Close application"
-                        title="Close"
-                        onClick={() => postNativeIpc('window:close')}
-                        className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[#E15554] hover:text-[#F18B8B] cursor-pointer"
-                      >
-                        <KubaiIcons.Close size={15} />
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
+                    ))}
+                    {isNativeDesktop && (
+                      <>
+                        <div className="mx-1 h-4 w-px bg-[var(--hairline)]" />
+                        <button
+                          type="button"
+                          aria-label="Minimize window"
+                          title="Minimize"
+                          onClick={() => postNativeIpc('window:minimize')}
+                          className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          <KubaiIcons.Minus size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Close application"
+                          title="Close"
+                          onClick={() => postNativeIpc('window:close')}
+                          className="inline-flex h-8 w-8 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[#E15554] hover:text-[#F18B8B] cursor-pointer"
+                        >
+                          <KubaiIcons.Close size={15} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             </header>
 
-            {/* Primary Workspace: Left Vertical Icons Menu (Swipe-Drawer on Android/Mobile) + Sliding Single-Screen Stage */}
+            {/* Primary Workspace: Left Vertical Icons Menu (Two-Stage Swipe Drawer on Android/Mobile) + Sliding Single-Screen Stage */}
             <div
               data-testid="workspace-container"
               onTouchStart={handleWorkspaceTouchStart}
@@ -1713,8 +2303,8 @@ export default function App() {
               onTouchCancel={handleWorkspaceTouchEnd}
               className="relative flex min-h-0 flex-1 overflow-hidden"
             >
-              {/* Subtle left-edge swipe indicator on Android/mobile when primary menu is hidden */}
-              {isMobileNavMode && !mobileNavOpen && (
+              {/* Subtle left-edge swipe indicator on Android/mobile when main menu is still hidden */}
+              {isMobileNavMode && mobileNavStage < 2 && (
                 <div
                   data-testid="mobile-left-swipe-edge"
                   aria-hidden="true"
@@ -1722,25 +2312,32 @@ export default function App() {
                 />
               )}
 
-              {/* Backdrop when Android/mobile swipe drawer is open */}
-              {isMobileNavMode && mobileNavOpen && (
+              {/* Backdrop to the right of open Android/mobile vertical menu(s) so revealed bars stay bright and clickable */}
+              {isMobileNavMode && mobileNavStage > 0 && (
                 <div
                   data-testid="mobile-nav-backdrop"
                   aria-hidden="true"
-                  onClick={() => setMobileNavOpen(false)}
-                  className="absolute inset-0 z-30 bg-black/55 transition-opacity"
+                  onClick={() => setMobileNavStage(0)}
+                  className={`absolute inset-y-0 right-0 z-30 bg-black/55 transition-all duration-200 ${
+                    mobileNavStage === 2
+                      ? isDoubleMenuScreen
+                        ? 'left-[126px]'
+                        : 'left-[64px]'
+                      : 'left-[66px]'
+                  }`}
                 />
               )}
 
-              {/* Vertical Icons Navigation Rail (Hidden off-canvas on Android/Mobile until left-swipe; double-menu screens show only their second bar) */}
+              {/* Main Vertical Icons Navigation Rail (Hidden off-canvas on Android/Mobile until swipe stage 2) */}
               <nav
                 data-testid="primary-nav-rail"
+                data-menu-visible={!isMobileNavMode || mobileMainMenuOpen ? 'true' : 'false'}
                 aria-label="Primary features"
-                aria-hidden={isMobileNavMode && !mobileNavOpen}
+                aria-hidden={isMobileNavMode && !mobileMainMenuOpen}
                 className={
                   isMobileNavMode
-                    ? `absolute inset-y-0 left-0 z-40 flex w-[64px] shrink-0 flex-col items-center justify-between border-r border-[var(--hairline-strong)] bg-[var(--panel-bg)] py-3 shadow-[14px_0_36px_rgba(0,0,0,0.7)] transition-transform duration-200 ease-out ${
-                        mobileNavOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
+                    ? `absolute inset-y-0 left-0 z-50 flex w-[64px] shrink-0 flex-col items-center justify-between border-r border-[var(--hairline-strong)] bg-[var(--panel-bg)] py-3 shadow-[14px_0_36px_rgba(0,0,0,0.7)] transition-transform duration-200 ease-out ${
+                        mobileMainMenuOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
                       }`
                     : 'flex w-[56px] sm:w-[62px] shrink-0 flex-col items-center justify-between border-r border-[var(--hairline)] bg-[rgba(var(--panel-rgb),var(--panel-alpha))] py-3'
                 }
@@ -1752,13 +2349,13 @@ export default function App() {
                       <button
                         key={id}
                         type="button"
-                        tabIndex={isMobileNavMode && !mobileNavOpen ? -1 : 0}
+                        tabIndex={isMobileNavMode && !mobileMainMenuOpen ? -1 : 0}
                         aria-label={label}
                         aria-current={isActive ? 'page' : undefined}
                         title={label}
                         onClick={() => {
                           setActiveScreen(id);
-                          if (isMobileNavMode) setMobileNavOpen(false);
+                          if (isMobileNavMode) setMobileNavStage(0);
                         }}
                         className={`relative flex h-11 w-11 items-center justify-center border transition-all duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--signal)] ${
                           isActive
@@ -1772,19 +2369,31 @@ export default function App() {
                   })}
                 </div>
 
-                {/* Native Rust GPUI Build Info Button */}
+                {/* About Aérison & Auto-Update Button */}
                 <button
                   type="button"
-                  tabIndex={isMobileNavMode && !mobileNavOpen ? -1 : 0}
+                  data-testid="open-about-update-btn"
+                  tabIndex={isMobileNavMode && !mobileMainMenuOpen ? -1 : 0}
                   aria-label="Native Rust GPUI build targets"
-                  title="Native Rust GPUI & GitHub Actions Build"
+                  title={
+                    updateResult?.updateAvailable
+                      ? `Update available: ${updateResult.latestVersion}`
+                      : 'About Aérison & Software Updates'
+                  }
                   onClick={() => {
                     setRustModalOpen(true);
-                    if (isMobileNavMode) setMobileNavOpen(false);
+                    if (isMobileNavMode) setMobileNavStage(0);
                   }}
-                  className="flex h-11 w-11 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                  className="relative flex h-11 w-11 items-center justify-center border border-transparent text-[var(--ink-muted)] hover:border-[var(--hairline)] hover:text-[var(--ink)] transition-colors cursor-pointer"
                 >
                   <KubaiIcons.PackageRust size={19} />
+                  {updateResult?.updateAvailable && (
+                    <span
+                      data-testid="nav-update-available-badge"
+                      aria-hidden="true"
+                      className="absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full bg-[var(--signal)] ring-2 ring-[var(--panel-bg)]"
+                    />
+                  )}
                 </button>
               </nav>
 
@@ -1824,7 +2433,6 @@ export default function App() {
                       deckTelemetry={deckTelemetry}
                       statusNote={statusNote}
                       windowSize={windowSize}
-                      isFetchingCover={isFetchingCover}
                       getFrequencyData={getFrequencyData}
                       onTogglePlay={handleTogglePlay}
                       onStop={handleStop}
@@ -1840,12 +2448,12 @@ export default function App() {
                       onAutoDjChange={setAutoDj}
                       onInstantBlendNext={() => nextTrack && triggerAutoDjBlend(nextTrack)}
                       onOpenFilesDialog={() => quickFileInputRef.current?.click()}
-                      onFetchCoverOnline={(trk) => void handleFetchCoverOnline(trk)}
                       queueTracks={(activePlaylist?.trackIds ?? [])
                         .map((id) => tracksById[id])
                         .filter(Boolean)}
-                      onPlayTrack={(trk) => void playTrackNow(trk)}
+                      onPlayTrack={(trk) => void handleToggleTrackPlay(trk)}
                       onRemoveTracksFromPlayer={(ids) => handleRemoveTracksFromPlayer(ids)}
+                      swipeToDeleteEnabled={isAndroidApp || isMobileNavMode}
                     />
                   </div>
 
@@ -1863,14 +2471,15 @@ export default function App() {
                       tracksById={tracksById}
                       activePlaylistName={activePlaylist?.name ?? 'Active Playlist'}
                       isImporting={isImportingFiles}
+                      isAndroidApp={isAndroidApp}
+                      isMobileNavMode={isMobileNavMode}
+                      mobileContextMenuOpen={activeScreen === 'explorer' && mobileContextMenuOpen}
+                      mobileMainMenuOpen={mobileMainMenuOpen}
                       onImportRealFiles={handleImportRealFiles}
                       onImportTrackReferences={handleImportTrackReferences}
                       onImportTrackIdsToPlaylist={handleImportTrackIdsToPlaylist}
-                      onRefreshLibrary={verifyAndPruneInaccessibleTracks}
-                      onPlayTrack={(trk) => {
-                        void playTrackNow(trk);
-                        setActiveScreen('player');
-                      }}
+                      onRefreshLibrary={handleRefreshLibrary}
+                      onPlayTrack={(trk) => void handlePlayFromExplorer(trk)}
                     />
                   </div>
 
@@ -1887,6 +2496,8 @@ export default function App() {
                       activePlaylistId={activePlaylist?.id ?? ''}
                       tracksById={tracksById}
                       currentTrackId={currentTrackId}
+                      isPlaying={isPlaying}
+                      isRadioActive={Boolean(currentRadio)}
                       lovedTrackIds={lovedTrackIds}
                       pqVaultUpdatedAt={pqVaultUpdatedAt}
                       onSelectPlaylist={setActivePlaylistId}
@@ -1929,10 +2540,11 @@ export default function App() {
                       onToggleLoveTrack={handleToggleLoveTrack}
                       onExportPqVault={handleExportPqVault}
                       onImportPqVault={handleImportPqVault}
-                      onPlayTrack={(trk) => {
-                        void playTrackNow(trk);
-                        setActiveScreen('player');
-                      }}
+                      onPlayTrack={(trk) => void handleToggleTrackPlay(trk)}
+                      swipeToDeleteEnabled={isAndroidApp || isMobileNavMode}
+                      isMobileNavMode={isMobileNavMode}
+                      mobileContextMenuOpen={activeScreen === 'playlists' && mobileContextMenuOpen}
+                      mobileMainMenuOpen={mobileMainMenuOpen}
                     />
                   </div>
 
@@ -2002,12 +2614,26 @@ export default function App() {
                           handleStop();
                           setActiveRadioId(null);
                         }
+                        setDeletedStationIds((prev) => Array.from(new Set([...prev, id])));
                         setStations((prev) => prev.filter((item) => item.id !== id));
+                      }}
+                      onDeleteStations={(ids) => {
+                        const removeSet = new Set(ids);
+                        if (activeRadioId && removeSet.has(activeRadioId)) {
+                          handleStop();
+                          setActiveRadioId(null);
+                        }
+                        setDeletedStationIds((prev) => Array.from(new Set([...prev, ...ids])));
+                        setStations((prev) => prev.filter((item) => !removeSet.has(item.id)));
                       }}
                       onSyncOpenStations={handleSyncOpenStations}
                       pqVaultUpdatedAt={pqVaultUpdatedAt}
                       onExportPqVault={handleExportPqVault}
                       onImportPqVault={handleImportPqVault}
+                      swipeToDeleteEnabled={isAndroidApp || isMobileNavMode}
+                      isMobileNavMode={isMobileNavMode}
+                      mobileContextMenuOpen={activeScreen === 'radio' && mobileContextMenuOpen}
+                      mobileMainMenuOpen={mobileMainMenuOpen}
                     />
                   </div>
 
@@ -2114,7 +2740,18 @@ export default function App() {
         )}
       </div>
 
-      <RustBuildModal open={rustModalOpen} onClose={() => setRustModalOpen(false)} />
+      <RustBuildModal
+        open={rustModalOpen}
+        onClose={() => setRustModalOpen(false)}
+        installedVersion={installedVersion}
+        updateResult={updateResult}
+        isCheckingUpdate={isCheckingUpdate}
+        isUpgrading={isUpgrading}
+        upgradeProgress={upgradeProgress}
+        upgradeNotice={upgradeNotice}
+        onCheckForUpdates={handleCheckForUpdates}
+        onPerformUpgrade={handlePerformUpgrade}
+      />
     </div>
   );
 }
