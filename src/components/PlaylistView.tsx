@@ -1081,7 +1081,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                         data-testid="playlist-cover-card"
                         data-track-id={trk.id}
                         data-deleting={isDeleting ? 'true' : 'false'}
-                        draggable={!isDeleting}
+                        draggable={!isDeleting && !swipeToDeleteEnabled}
                         onDragStart={(e) => {
                           if (isDeleting) return;
                           handleTrackDragStart(e, trk.id, idx);
@@ -1160,7 +1160,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                               if (isDeleting) return;
                               onPlayTrack(trk);
                             }}
-                            className="absolute right-2 bottom-2 flex h-10 w-10 items-center justify-center border border-[var(--signal)] bg-[var(--signal)] text-[var(--signal-ink)] opacity-95 hover:brightness-110 cursor-pointer"
+                            className="absolute right-2 bottom-2 flex h-10 w-10 items-center justify-center border border-[var(--signal)] bg-[var(--signal)] text-[var(--signal-ink)] opacity-95 hover:brightness-110 cursor-pointer touch-manipulation"
                           >
                             {isPlayingThis ? <KubaiIcons.Stop size={15} /> : <KubaiIcons.Play size={16} />}
                           </button>
@@ -1250,7 +1250,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                           data-track-id={trk.id}
                           data-playing={isPlayingThis ? 'true' : 'false'}
                           data-deleting={isDeleting ? 'true' : 'false'}
-                          draggable={!isDeleting}
+                          draggable={!isDeleting && !swipeToDeleteEnabled}
                           onDragStart={(e) => {
                             if (isDeleting) return;
                             handleTrackDragStart(e, trk.id, idx);
@@ -1335,7 +1335,7 @@ export const PlaylistView: React.FC<PlaylistViewProps> = ({
                                   onPlayTrack(trk);
                                 }
                               }}
-                              className="flex w-full min-w-0 items-center gap-2.5 text-left cursor-pointer"
+                              className="flex w-full min-w-0 items-center gap-2.5 text-left cursor-pointer touch-manipulation"
                             >
                               <div className="h-9 w-9 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">
                                 {trk.coverUrl ? (

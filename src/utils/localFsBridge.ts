@@ -100,15 +100,17 @@ export interface PickedDirectoryFile {
   handleKey?: string;
 }
 
-// IndexedDB store for lightweight FileSystemFileHandle references, track metadata, and cover art
-// (NEVER stores full audio file bytes!)
+// IndexedDB store for lightweight FileSystemFileHandle references, track metadata, cover art,
+// and an audio_blobs fallback strictly for Android WebView / mobile browsers lacking showDirectoryPicker.
 const IDB_NAME = 'aerison_file_handles_v1';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 const IDB_STORE = 'handles';
 const IDB_COVERS_STORE = 'covers';
 const IDB_LIBRARY_STORE = 'library';
+const IDB_AUDIO_BLOBS_STORE = 'audio_blobs';
 const IMPORTED_TRACKS_STORAGE_KEY = 'aerison_imported_tracks_v1';
 const MAX_INLINE_LS_COVER_CHARS = 32_000;
+export const MAX_MOBILE_PERSISTED_AUDIO_BYTES = 45 * 1024 * 1024;
 
 interface FileSystemHandleLike {
   kind: 'file' | 'directory';
@@ -142,6 +144,9 @@ function openHandleDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(IDB_LIBRARY_STORE)) {
           db.createObjectStore(IDB_LIBRARY_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_AUDIO_BLOBS_STORE)) {
+          db.createObjectStore(IDB_AUDIO_BLOBS_STORE);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -189,6 +194,64 @@ export async function deleteFileHandleRef(key: string): Promise<void> {
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Persists an imported audio Blob in IndexedDB strictly on platforms lacking
+ * FileSystemFileHandle (such as Android WebView / Android Chrome) so selected tracks
+ * remain playable in Player and Playlists after closing & reopening the app.
+ */
+export async function saveLocalAudioBlob(trackId: string, blob: Blob): Promise<boolean> {
+  if (!trackId || blob.size <= 0 || blob.size > MAX_MOBILE_PERSISTED_AUDIO_BYTES) {
+    return false;
+  }
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_AUDIO_BLOBS_STORE)) return false;
+  return new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_AUDIO_BLOBS_STORE, 'readwrite');
+      tx.objectStore(IDB_AUDIO_BLOBS_STORE).put(blob, trackId);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function getLocalAudioBlob(trackId: string): Promise<Blob | null> {
+  if (!trackId) return null;
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_AUDIO_BLOBS_STORE)) return null;
+  return new Promise<Blob | null>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_AUDIO_BLOBS_STORE, 'readonly');
+      const req = tx.objectStore(IDB_AUDIO_BLOBS_STORE).get(trackId);
+      req.onsuccess = () => {
+        const val = req.result;
+        resolve(val instanceof Blob ? val : null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function deleteLocalAudioBlob(trackId: string): Promise<void> {
+  if (!trackId) return;
+  const db = await openHandleDb();
+  if (!db || !db.objectStoreNames.contains(IDB_AUDIO_BLOBS_STORE)) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_AUDIO_BLOBS_STORE, 'readwrite');
+      tx.objectStore(IDB_AUDIO_BLOBS_STORE).delete(trackId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -510,10 +573,16 @@ export async function verifyTrackAccessibility(track: Track): Promise<boolean> {
     try {
       const res = await fetch(track.sourceUrl, { method: 'GET' });
       void res.body?.cancel();
-      return res.ok;
+      if (res.ok) return true;
     } catch {
-      return false;
+      // fall through to IndexedDB blob check
     }
+  }
+
+  // 4. Android / mobile browser IndexedDB persisted audio blob fallback
+  const storedBlob = await getLocalAudioBlob(track.id);
+  if (storedBlob && storedBlob.size > 0) {
+    return true;
   }
 
   return false;
@@ -557,6 +626,11 @@ export async function resolveTrackSourceForPlayback(track: Track): Promise<strin
     } catch {
       return null;
     }
+  }
+  // Fallback for Android WebView / mobile browsers lacking File System Access API
+  const storedBlob = await getLocalAudioBlob(track.id);
+  if (storedBlob && storedBlob.size > 0) {
+    return URL.createObjectURL(storedBlob);
   }
   return null;
 }

@@ -840,8 +840,9 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                   <div
                     data-testid="player-track-card"
                     data-track-id={trk.id}
+                    data-playing={isActive && isPlaying ? 'true' : 'false'}
                     data-deleting={isDeleting ? 'true' : 'false'}
-                    draggable={!isDeleting}
+                    draggable={!isDeleting && !swipeToDeleteEnabled}
                     onDragStart={(e) => {
                       if (isDeleting) return;
                       const ids = isSelected ? selectedTrackIds : [trk.id];
@@ -857,7 +858,16 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                       setDraggingTrackIds([]);
                       setIsTrashOver(false);
                     }}
-                    className={`flex select-none items-center gap-2 border p-2 transition-colors ${
+                    onClick={(e) => {
+                      if (isDeleting) return;
+                      if ((e.target as HTMLElement | null)?.closest('button, input')) return;
+                      if (selectionMode) {
+                        toggleTrackSelection(trk.id, idx, e.shiftKey);
+                      } else {
+                        onPlayTrack(trk);
+                      }
+                    }}
+                    className={`flex select-none items-center gap-2 border p-2 transition-colors touch-manipulation ${
                       isDeleting
                         ? 'border-[#E15554]/85 bg-[#E15554]/14'
                         : isSelected
@@ -901,7 +911,7 @@ export const PlayerStageView: React.FC<PlayerStageViewProps> = ({
                           onPlayTrack(trk);
                         }
                       }}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer touch-manipulation"
                     >
                       <div className="h-10 w-10 shrink-0 overflow-hidden border border-[var(--hairline)] bg-[var(--well-bg)]">
                         {trk.coverUrl ? (

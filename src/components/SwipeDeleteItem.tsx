@@ -250,6 +250,17 @@ export const SwipeToDeleteRow: React.FC<SwipeToDeleteRowProps> = ({
     }
   };
 
+  const cancelGesture = () => {
+    const g = gestureRef.current;
+    if (!g.active) return;
+    g.active = false;
+    g.lock = 'none';
+    g.moved = false;
+    setIsDragging(false);
+    setOffsetX(isRevealed ? -revealWidth : 0);
+    g.currentOffset = isRevealed ? -revealWidth : 0;
+  };
+
   const handleClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
     if (suppressNextClickRef.current) {
       e.preventDefault();
@@ -279,7 +290,7 @@ export const SwipeToDeleteRow: React.FC<SwipeToDeleteRowProps> = ({
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={finishGesture}
-      onTouchCancel={finishGesture}
+      onTouchCancel={cancelGesture}
       onClickCapture={handleClickCapture}
       className={`relative ${isDeleting ? 'radio-trash-deleting pointer-events-none overflow-visible' : 'overflow-hidden'} ${className}`}
     >

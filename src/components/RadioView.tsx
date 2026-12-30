@@ -1290,7 +1290,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                             data-selected={isSel ? 'true' : 'false'}
                             data-last-played={st.id === lastPlayedStationId ? 'true' : 'false'}
                             data-deleting={isDeleting ? 'true' : 'false'}
-                            draggable={!isDeleting}
+                            draggable={!isDeleting && !swipeToDeleteEnabled}
                             onDragStart={(e) => {
                               if (isDeleting) return;
                               const ids = isDeleteChecked ? selectedDeleteIds : [st.id];
@@ -1393,6 +1393,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
                                   : `Play radio station ${st.name}`
                               }
                               title={isPlayingThis ? 'Stop station' : 'Play station'}
+                              className="touch-manipulation"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedStationId(st.id);

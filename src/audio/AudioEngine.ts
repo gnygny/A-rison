@@ -53,6 +53,12 @@ export class SonorAudioEngine {
   private mediaElB: HTMLAudioElement | null = null;
   private mediaSrcA: MediaElementAudioSourceNode | null = null;
   private mediaSrcB: MediaElementAudioSourceNode | null = null;
+  // Direct non-CORS HTMLAudioElement used as automatic fallback when a live radio stream
+  // or remote audio URL omits Access-Control-Allow-Origin headers (common on Icecast/Shoutcast).
+  private directEl: HTMLAudioElement | null = null;
+  private usingDirectEl = false;
+  private playRequestId = 0;
+  private gestureUnlockBound: (() => void) | null = null;
 
   // Procedural audiophile synth engine for built-in tracks & offline radio preview
   private synthTimer: number | null = null;
@@ -69,17 +75,187 @@ export class SonorAudioEngine {
   private tickTimer: number | null = null;
   private transitionTimer: number | null = null;
   private lastTickTs = 0;
+  private activeMediaErrorCleanup: (() => void) | null = null;
 
   private callbacks: EngineCallbacks;
 
   constructor(callbacks: EngineCallbacks) {
     this.callbacks = callbacks;
+    this.bindGestureUnlock();
+  }
+
+  private bindGestureUnlock(): void {
+    if (typeof window === 'undefined') return;
+    const unlock = () => {
+      this.unlockAudio();
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('touchend', unlock, true);
+      window.removeEventListener('click', unlock, true);
+      this.gestureUnlockBound = null;
+    };
+    this.gestureUnlockBound = unlock;
+    window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
+    window.addEventListener('touchend', unlock, { capture: true, passive: true });
+    window.addEventListener('click', unlock, { capture: true, passive: true });
+  }
+
+  /**
+   * Synchronously unlocks Web Audio inside a user gesture handler (critical on Android WebView
+   * & mobile Chrome BEFORE any async await crosses a microtask boundary).
+   */
+  public unlockAudio(): void {
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      // Play a silent 1-sample buffer to prime the Android WebView audio thread
+      if (ctx.state !== 'running') {
+        const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+        const src = ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(ctx.destination);
+        src.start(0);
+      }
+    } catch {
+      // Ignore if environment forbids Web Audio construction
+    }
+  }
+
+  private async ensureRunningContext(): Promise<AudioContext> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      try {
+        await Promise.race([
+          ctx.resume(),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+        ]);
+      } catch {
+        // Proceed gracefully even if resume() is deferred by the OS
+      }
+    }
+    return ctx;
+  }
+
+  private configureAudioElement(el: HTMLAudioElement, withCors: boolean): void {
+    el.preload = 'auto';
+    el.setAttribute('playsinline', 'true');
+    el.setAttribute('webkit-playsinline', 'true');
+    if (withCors) {
+      el.crossOrigin = 'anonymous';
+    } else {
+      el.removeAttribute('crossorigin');
+    }
+  }
+
+  private ensureDirectElement(): HTMLAudioElement {
+    if (!this.directEl) {
+      const el = new Audio();
+      this.configureAudioElement(el, false);
+      el.volume = this.muted ? 0 : this.volume;
+      el.muted = this.muted;
+      this.directEl = el;
+    }
+    return this.directEl;
+  }
+
+  private clearActiveMediaErrorListener(): void {
+    if (this.activeMediaErrorCleanup) {
+      this.activeMediaErrorCleanup();
+      this.activeMediaErrorCleanup = null;
+    }
+  }
+
+  private stopElement(el: HTMLAudioElement | null, clearSrc = false): void {
+    if (!el) return;
+    try {
+      el.pause();
+      if (clearSrc && el.hasAttribute('src')) {
+        el.removeAttribute('src');
+        el.load();
+      }
+    } catch {
+      // Ignore teardown errors on partially initialized media elements
+    }
+  }
+
+  private safeSetCurrentTime(el: HTMLAudioElement, startSec: number): void {
+    const target = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    if (target <= 0) {
+      if (el.readyState >= 1) {
+        try {
+          el.currentTime = 0;
+        } catch {
+          // Ignore seek errors before metadata is ready
+        }
+      }
+      return;
+    }
+    if (el.readyState >= 1) {
+      try {
+        el.currentTime = target;
+      } catch {
+        // Ignore seek errors on non-seekable streams
+      }
+      return;
+    }
+    const onLoaded = () => {
+      el.removeEventListener('loadedmetadata', onLoaded);
+      try {
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          el.currentTime = Math.min(target, Math.max(0, el.duration - 0.1));
+        } else {
+          el.currentTime = target;
+        }
+      } catch {
+        // Ignore seek errors on streams that reject early seeking
+      }
+    };
+    el.addEventListener('loadedmetadata', onLoaded, { once: true });
+  }
+
+  private waitForElementPlay(el: HTMLAudioElement, timeoutMs = 6000): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        el.removeEventListener('error', onError);
+        el.removeEventListener('playing', onPlaying);
+        window.clearTimeout(timer);
+      };
+      const done = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err !== undefined) reject(err);
+        else resolve();
+      };
+      const onError = () => done(el.error ?? new Error('Media playback error'));
+      const onPlaying = () => done();
+      const timer = window.setTimeout(() => done(), timeoutMs);
+
+      el.addEventListener('error', onError, { once: true });
+      el.addEventListener('playing', onPlaying, { once: true });
+
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise.then(
+          () => {
+            // Wait briefly for an immediate synchronous decode/CORS error before declaring success
+            window.setTimeout(() => {
+              if (!settled && el.error) done(el.error);
+              else if (!settled && el.readyState >= 2) done();
+            }, 180);
+          },
+          (err) => done(err)
+        );
+      }
+    });
   }
 
   private ensureContext(): AudioContext {
     if (this.ctx) {
       if (this.ctx.state === 'suspended') {
-        void this.ctx.resume();
+        void this.ctx.resume().catch(() => {});
       }
       return this.ctx;
     }
@@ -244,16 +420,14 @@ export class SonorAudioEngine {
     this.masterGain.connect(this.analyserNode);
     this.analyserNode.connect(ctx.destination);
 
-    // Prepare dual HTMLAudioElements for real files & Shoutcast/Icecast streams
+    // Prepare dual HTMLAudioElements for real files & CORS-enabled Shoutcast/Icecast streams
     this.mediaElA = new Audio();
-    this.mediaElA.crossOrigin = 'anonymous';
-    this.mediaElA.preload = 'auto';
+    this.configureAudioElement(this.mediaElA, true);
     this.mediaSrcA = ctx.createMediaElementSource(this.mediaElA);
     this.mediaSrcA.connect(this.deckFilterA);
 
     this.mediaElB = new Audio();
-    this.mediaElB.crossOrigin = 'anonymous';
-    this.mediaElB.preload = 'auto';
+    this.configureAudioElement(this.mediaElB, true);
     this.mediaSrcB = ctx.createMediaElementSource(this.mediaElB);
     this.mediaSrcB.connect(this.deckFilterB);
 
@@ -273,12 +447,19 @@ export class SonorAudioEngine {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.02);
     }
+    if (this.directEl) {
+      this.directEl.volume = this.muted ? 0 : this.volume;
+    }
   }
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.02);
+    }
+    if (this.directEl) {
+      this.directEl.muted = this.muted;
+      this.directEl.volume = this.muted ? 0 : this.volume;
     }
   }
 
@@ -371,9 +552,13 @@ export class SonorAudioEngine {
   }
 
   public async playTrack(track: Track, startSec = 0): Promise<void> {
-    const ctx = this.ensureContext();
+    const reqId = ++this.playRequestId;
+    this.unlockAudio();
+    this.clearActiveMediaErrorListener();
     this.stopSynth();
     this.clearTimers();
+    this.stopElement(this.directEl, true);
+    this.usingDirectEl = false;
     this.isRadioMode = false;
     this.currentRadio = null;
     this.currentTrack = track;
@@ -381,9 +566,12 @@ export class SonorAudioEngine {
     this.duration = track.duration;
     this.isPlaying = true;
 
+    const ctx = await this.ensureRunningContext();
+    if (reqId !== this.playRequestId || !this.isPlaying) return;
+
     const activeEl = this.activeDeck === 'A' ? this.mediaElA! : this.mediaElB!;
     const inactiveEl = this.activeDeck === 'A' ? this.mediaElB! : this.mediaElA!;
-    inactiveEl.pause();
+    this.stopElement(inactiveEl, false);
 
     const activeGain = this.activeDeck === 'A' ? this.deckGainA! : this.deckGainB!;
     const inactiveGain = this.activeDeck === 'A' ? this.deckGainB! : this.deckGainA!;
@@ -391,26 +579,114 @@ export class SonorAudioEngine {
     inactiveGain.gain.setTargetAtTime(0, ctx.currentTime, 0.02);
 
     if (track.sourceUrl) {
+      const isRemoteHttp = /^https?:\/\//i.test(track.sourceUrl);
       activeEl.src = track.sourceUrl;
-      activeEl.currentTime = startSec;
       activeEl.playbackRate = 1;
+      activeEl.load();
+      this.safeSetCurrentTime(activeEl, startSec);
+
+      const handleLaterError = () => {
+        if (reqId !== this.playRequestId || !this.isPlaying) return;
+        if (!activeEl.getAttribute('src')) return;
+        if (isRemoteHttp && !this.usingDirectEl) {
+          void this.playDirectFallbackUrl(track.sourceUrl!, startSec, reqId, () => {
+            this.startMusicalSynth(track.bpm, track.synthSeed ?? 1, this.activeDeck);
+            this.callbacks.onStatusMessage?.(`Preview mode for "${track.title}"`);
+          });
+        } else if (!track.isLocalImport) {
+          this.startMusicalSynth(track.bpm, track.synthSeed ?? 1, this.activeDeck);
+        } else {
+          this.callbacks.onStatusMessage?.(
+            `Unable to decode "${track.title}" on this device (${track.format})`
+          );
+        }
+      };
+
+      activeEl.addEventListener('error', handleLaterError, { once: true });
+      this.activeMediaErrorCleanup = () => activeEl.removeEventListener('error', handleLaterError);
+
       try {
-        await activeEl.play();
+        await this.waitForElementPlay(activeEl, 5500);
+        if (reqId !== this.playRequestId || !this.isPlaying) {
+          this.stopElement(activeEl, false);
+          return;
+        }
       } catch {
-        this.startMusicalSynth(track.bpm, track.synthSeed ?? 1, this.activeDeck);
+        if (reqId !== this.playRequestId || !this.isPlaying) return;
+        this.clearActiveMediaErrorListener();
+        if (isRemoteHttp) {
+          await this.playDirectFallbackUrl(track.sourceUrl, startSec, reqId, () => {
+            if (!track.isLocalImport) {
+              this.startMusicalSynth(track.bpm, track.synthSeed ?? 1, this.activeDeck);
+            } else {
+              this.callbacks.onStatusMessage?.(
+                `Unable to play "${track.title}" — check file format or re-import it`
+              );
+            }
+          });
+        } else {
+          this.startMusicalSynth(track.bpm, track.synthSeed ?? 1, this.activeDeck);
+          if (track.isLocalImport) {
+            this.callbacks.onStatusMessage?.(
+              `Playback fallback active for "${track.title}" (${track.format})`
+            );
+          }
+        }
       }
     } else {
-      activeEl.pause();
+      this.stopElement(activeEl, true);
       this.startMusicalSynth(track.bpm, track.synthSeed ?? 1, this.activeDeck);
     }
 
+    if (reqId !== this.playRequestId || !this.isPlaying) return;
     this.startProgressLoop();
   }
 
+  private async playDirectFallbackUrl(
+    url: string,
+    startSec: number,
+    reqId: number,
+    onFail: () => void
+  ): Promise<boolean> {
+    if (reqId !== this.playRequestId || !this.isPlaying) return false;
+    this.stopElement(this.mediaElA, true);
+    this.stopElement(this.mediaElB, true);
+
+    const direct = this.ensureDirectElement();
+    direct.volume = this.muted ? 0 : this.volume;
+    direct.muted = this.muted;
+    direct.src = url;
+    direct.playbackRate = 1;
+    direct.load();
+    if (!this.isRadioMode) {
+      this.safeSetCurrentTime(direct, startSec);
+    }
+    this.usingDirectEl = true;
+
+    try {
+      await this.waitForElementPlay(direct, 6500);
+      if (reqId !== this.playRequestId || !this.isPlaying) {
+        this.stopElement(direct, false);
+        return false;
+      }
+      return true;
+    } catch {
+      if (reqId !== this.playRequestId || !this.isPlaying) return false;
+      this.usingDirectEl = false;
+      this.stopElement(direct, true);
+      onFail();
+      return false;
+    }
+  }
+
   public async playRadioStation(station: RadioStation): Promise<void> {
-    const ctx = this.ensureContext();
+    const reqId = ++this.playRequestId;
+    this.unlockAudio();
+    this.clearActiveMediaErrorListener();
     this.stopSynth();
     this.clearTimers();
+    this.stopElement(this.directEl, true);
+    this.usingDirectEl = false;
     this.isRadioMode = true;
     this.currentTrack = null;
     this.currentRadio = station;
@@ -418,26 +694,62 @@ export class SonorAudioEngine {
     this.duration = 0;
     this.isPlaying = true;
 
+    const ctx = await this.ensureRunningContext();
+    if (reqId !== this.playRequestId || !this.isPlaying) return;
+
     const activeEl = this.activeDeck === 'A' ? this.mediaElA! : this.mediaElB!;
     const inactiveEl = this.activeDeck === 'A' ? this.mediaElB! : this.mediaElA!;
-    inactiveEl.pause();
+    this.stopElement(inactiveEl, false);
 
     const activeGain = this.activeDeck === 'A' ? this.deckGainA! : this.deckGainB!;
     const inactiveGain = this.activeDeck === 'A' ? this.deckGainB! : this.deckGainA!;
     activeGain.gain.setTargetAtTime(1, ctx.currentTime, 0.03);
     inactiveGain.gain.setTargetAtTime(0, ctx.currentTime, 0.03);
 
-    activeEl.src = station.streamURL;
-    activeEl.playbackRate = 1;
-
-    try {
-      await activeEl.play();
-      this.callbacks.onStatusMessage?.(`Connected via ${station.protocol} · ${station.codec} ${station.bitrate} kbps`);
-    } catch {
-      // Offline / CORS-restricted stream fallback: smooth ambient broadcast tone so UI & EQ remain alive
+    const startAmbientFallback = () => {
+      if (reqId !== this.playRequestId || !this.isPlaying) return;
       const seed = (station.name.charCodeAt(0) % 7) + 1;
       this.startMusicalSynth(102, seed, this.activeDeck);
       this.callbacks.onStatusMessage?.(`Stream preview (${station.protocol} · ${station.city})`);
+    };
+
+    const retryDirectNoCors = async () => {
+      if (reqId !== this.playRequestId || !this.isPlaying) return;
+      this.clearActiveMediaErrorListener();
+      const ok = await this.playDirectFallbackUrl(station.streamURL, 0, reqId, startAmbientFallback);
+      if (ok && reqId === this.playRequestId && this.isPlaying) {
+        this.callbacks.onStatusMessage?.(
+          `Live stream (Direct) · ${station.protocol} · ${station.codec} ${station.bitrate} kbps`
+        );
+      }
+    };
+
+    activeEl.src = station.streamURL;
+    activeEl.playbackRate = 1;
+    activeEl.load();
+
+    const handleLaterStreamError = () => {
+      if (reqId !== this.playRequestId || !this.isPlaying || this.usingDirectEl) return;
+      if (!activeEl.getAttribute('src')) return;
+      void retryDirectNoCors();
+    };
+    activeEl.addEventListener('error', handleLaterStreamError, { once: true });
+    this.activeMediaErrorCleanup = () => activeEl.removeEventListener('error', handleLaterStreamError);
+
+    try {
+      await this.waitForElementPlay(activeEl, 5500);
+      if (reqId !== this.playRequestId || !this.isPlaying) {
+        this.stopElement(activeEl, false);
+        return;
+      }
+      this.callbacks.onStatusMessage?.(
+        `Connected via ${station.protocol} · ${station.codec} ${station.bitrate} kbps`
+      );
+    } catch {
+      if (reqId !== this.playRequestId || !this.isPlaying) return;
+      // Most Icecast/Shoutcast radio streams lack CORS headers, which silences/blocks Web Audio
+      // MediaElementAudioSourceNode on Android WebView & Chrome. Retry directly without CORS.
+      await retryDirectNoCors();
     }
   }
 
@@ -445,7 +757,15 @@ export class SonorAudioEngine {
    * Executes a live Auto-DJ beat-matched crossfade transition from the active deck to the next track.
    */
   public async transitionToTrack(nextTrack: Track, config: AutoDjConfig): Promise<void> {
-    const ctx = this.ensureContext();
+    const reqId = ++this.playRequestId;
+    this.unlockAudio();
+    this.clearActiveMediaErrorListener();
+    this.stopElement(this.directEl, true);
+    this.usingDirectEl = false;
+
+    const ctx = await this.ensureRunningContext();
+    if (reqId !== this.playRequestId) return;
+
     const outDeck = this.activeDeck;
     const inDeck: 'A' | 'B' = outDeck === 'A' ? 'B' : 'A';
     const outGain = outDeck === 'A' ? this.deckGainA! : this.deckGainB!;
@@ -484,27 +804,32 @@ export class SonorAudioEngine {
     inGain.gain.setValueAtTime(0.001, ctx.currentTime);
     outGain.gain.setValueAtTime(1, ctx.currentTime);
 
-    // Start incoming track
-    if (nextTrack.sourceUrl) {
-      inEl.src = nextTrack.sourceUrl;
-      inEl.currentTime = 0;
-      inEl.playbackRate = pitchRatio;
-      try {
-        await inEl.play();
-      } catch {
-        this.startMusicalSynth(nextTrack.bpm * pitchRatio, nextTrack.synthSeed ?? 2, inDeck);
-      }
-    } else {
-      this.stopSynth();
-      this.startMusicalSynth(nextTrack.bpm * pitchRatio, nextTrack.synthSeed ?? 2, inDeck);
-    }
-
     this.activeDeck = inDeck;
     this.currentTrack = nextTrack;
     this.isRadioMode = false;
     this.currentTime = 0;
     this.duration = nextTrack.duration;
     this.isPlaying = true;
+
+    // Start incoming track
+    if (nextTrack.sourceUrl) {
+      inEl.src = nextTrack.sourceUrl;
+      inEl.playbackRate = pitchRatio;
+      inEl.load();
+      this.safeSetCurrentTime(inEl, 0);
+      try {
+        await this.waitForElementPlay(inEl, 5500);
+      } catch {
+        if (reqId !== this.playRequestId) return;
+        this.startMusicalSynth(nextTrack.bpm * pitchRatio, nextTrack.synthSeed ?? 2, inDeck);
+      }
+    } else {
+      this.stopElement(inEl, true);
+      this.stopSynth();
+      this.startMusicalSynth(nextTrack.bpm * pitchRatio, nextTrack.synthSeed ?? 2, inDeck);
+    }
+
+    if (reqId !== this.playRequestId) return;
 
     const startMs = performance.now();
     const totalMs = durationSec * 1000;
@@ -528,7 +853,7 @@ export class SonorAudioEngine {
           window.clearInterval(this.transitionTimer);
           this.transitionTimer = null;
         }
-        outEl.pause();
+        this.stopElement(outEl, false);
         outFilter.type = 'allpass';
         inFilter.type = 'allpass';
         inEl.playbackRate = 1;
@@ -540,11 +865,15 @@ export class SonorAudioEngine {
   }
 
   public pause(): void {
+    this.playRequestId += 1;
     this.isPlaying = false;
+    this.clearActiveMediaErrorListener();
     this.stopSynth();
     this.clearTimers();
-    this.mediaElA?.pause();
-    this.mediaElB?.pause();
+    this.usingDirectEl = false;
+    this.stopElement(this.mediaElA, false);
+    this.stopElement(this.mediaElB, false);
+    this.stopElement(this.directEl, false);
   }
 
   public async resume(): Promise<void> {
@@ -559,6 +888,9 @@ export class SonorAudioEngine {
 
   public stop(): void {
     this.pause();
+    this.stopElement(this.mediaElA, true);
+    this.stopElement(this.mediaElB, true);
+    this.stopElement(this.directEl, true);
     this.currentTime = 0;
     this.callbacks.onTimeUpdate(0, this.duration);
   }
@@ -567,9 +899,13 @@ export class SonorAudioEngine {
     if (this.isRadioMode) return;
     const clamped = Math.max(0, Math.min(this.duration || 1, seconds));
     this.currentTime = clamped;
-    const activeEl = this.activeDeck === 'A' ? this.mediaElA : this.mediaElB;
-    if (activeEl && this.currentTrack?.sourceUrl && Number.isFinite(activeEl.duration)) {
-      activeEl.currentTime = clamped;
+    const activeEl = this.usingDirectEl
+      ? this.directEl
+      : this.activeDeck === 'A'
+        ? this.mediaElA
+        : this.mediaElB;
+    if (activeEl && this.currentTrack?.sourceUrl) {
+      this.safeSetCurrentTime(activeEl, clamped);
     }
     this.callbacks.onTimeUpdate(this.currentTime, this.duration);
   }
@@ -579,8 +915,18 @@ export class SonorAudioEngine {
     this.lastTickTs = performance.now();
     this.tickTimer = window.setInterval(() => {
       if (!this.isPlaying || this.isRadioMode) return;
-      const activeEl = this.activeDeck === 'A' ? this.mediaElA : this.mediaElB;
-      if (this.currentTrack?.sourceUrl && activeEl && !activeEl.paused && Number.isFinite(activeEl.duration)) {
+      const activeEl = this.usingDirectEl
+        ? this.directEl
+        : this.activeDeck === 'A'
+          ? this.mediaElA
+          : this.mediaElB;
+      if (
+        this.currentTrack?.sourceUrl &&
+        activeEl &&
+        !activeEl.paused &&
+        Number.isFinite(activeEl.duration) &&
+        activeEl.duration > 0
+      ) {
         this.currentTime = activeEl.currentTime;
         this.duration = activeEl.duration;
       } else {
@@ -697,6 +1043,16 @@ export class SonorAudioEngine {
 
   public dispose(): void {
     this.pause();
+    if (this.gestureUnlockBound && typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.gestureUnlockBound, true);
+      window.removeEventListener('touchend', this.gestureUnlockBound, true);
+      window.removeEventListener('click', this.gestureUnlockBound, true);
+      this.gestureUnlockBound = null;
+    }
+    this.stopElement(this.mediaElA, true);
+    this.stopElement(this.mediaElB, true);
+    this.stopElement(this.directEl, true);
+    this.directEl = null;
     if (this.transitionTimer) window.clearInterval(this.transitionTimer);
     if (this.ctx) {
       void this.ctx.close();

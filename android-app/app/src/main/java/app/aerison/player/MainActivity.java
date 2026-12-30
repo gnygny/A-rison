@@ -52,12 +52,15 @@ public class MainActivity extends AppCompatActivity {
                                 for (int i = 0; i < clipData.getItemCount(); i++) {
                                     Uri u = clipData.getItemAt(i).getUri();
                                     if (u != null) {
+                                        persistDocumentReadPermission(u, data.getFlags());
                                         picked.add(u);
                                     }
                                 }
                                 uris = picked.toArray(new Uri[0]);
                             } else if (data.getData() != null) {
-                                uris = new Uri[] { data.getData() };
+                                Uri u = data.getData();
+                                persistDocumentReadPermission(u, data.getFlags());
+                                uris = new Uri[] { u };
                             }
                         }
                         fileChooserCallback.onReceiveValue(uris);
@@ -86,7 +89,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
 
@@ -135,6 +138,10 @@ public class MainActivity extends AppCompatActivity {
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                intent.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                );
                 try {
                     filePickerLauncher.launch(intent);
                     return true;
@@ -157,6 +164,21 @@ public class MainActivity extends AppCompatActivity {
         });
 
         webView.loadUrl(START_URL);
+    }
+
+    private void persistDocumentReadPermission(Uri uri, int intentFlags) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) {
+            return;
+        }
+        try {
+            int takeFlags = intentFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if (takeFlags == 0) {
+                takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            }
+            getContentResolver().takePersistableUriPermission(uri, takeFlags);
+        } catch (Throwable ignored) {
+            // Some document providers (e.g. transient pickers) do not support persistable grants
+        }
     }
 
     private static String resolveAndroidDownloadPath() {

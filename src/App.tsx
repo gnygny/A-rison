@@ -65,6 +65,7 @@ import {
   buildAndroidDefaultFolders,
   buildLightweightTrackRef,
   deleteFileHandleRef,
+  deleteLocalAudioBlob,
   deleteTrackCoversFromIdb,
   fetchNativeDrives,
   getAndroidDownloadPath,
@@ -75,6 +76,7 @@ import {
   mapTrackPathsForAndroid,
   resolveTrackSourceForPlayback,
   saveImportedTrackRefs,
+  saveLocalAudioBlob,
   type PickedDirectoryFile,
 } from './utils/localFsBridge';
 import {
@@ -1092,6 +1094,7 @@ export default function App() {
         if (trk?.fileHandleKey) {
           void deleteFileHandleRef(trk.fileHandleKey);
         }
+        void deleteLocalAudioBlob(id);
         if (trk?.sourceUrl?.startsWith('blob:')) {
           URL.revokeObjectURL(trk.sourceUrl);
         }
@@ -1198,6 +1201,8 @@ export default function App() {
 
   const playTrackNow = useCallback(
     async (track: Track) => {
+      // Synchronously unlock Web Audio inside the tap/click gesture BEFORE any await
+      engineRef.current?.unlockAudio();
       // Ensure the track is always registered in tracksById so the Player shows its info & cover
       const existing = tracksByIdRef.current[track.id];
       let playableTrack: Track = existing ? { ...track, ...existing } : track;
@@ -1379,6 +1384,7 @@ export default function App() {
       setIsPlaying(false);
       return;
     }
+    engineRef.current?.unlockAudio();
     if (currentRadio) {
       setLastPlayedRadioId(currentRadio.id);
       setIsPlaying(true);
@@ -1433,6 +1439,7 @@ export default function App() {
         setStatusNote(`Stopped "${track.title}"`);
         return;
       }
+      engineRef.current?.unlockAudio();
       await playTrackNow(track);
     },
     [activeRadioId, currentTrackId, isPlaying, playTrackNow]
@@ -1446,6 +1453,7 @@ export default function App() {
       setStatusNote(`Stopped ${station.name}`);
       return;
     }
+    engineRef.current?.unlockAudio();
     setActiveRadioId(station.id);
     setIsPlaying(true);
     setStatusNote(`Tuning ${station.name} (${station.protocol} · ${station.bitrate} kbps)...`);
@@ -1533,6 +1541,7 @@ export default function App() {
   // keeps it in the player queue, switches to Player, extracts its info & cover, and plays it
   const handlePlayFromExplorer = useCallback(
     async (trk: Track) => {
+      engineRef.current?.unlockAudio();
       setTracksById((prev) => ({
         ...prev,
         [trk.id]: prev[trk.id] ? { ...trk, ...prev[trk.id] } : trk,
@@ -1624,6 +1633,16 @@ export default function App() {
             sourceUrl: objectUrl,
           });
           if (!baseRef) continue;
+
+          // Android WebView & mobile browsers lack showDirectoryPicker / FileSystemFileHandle,
+          // so persist the picked audio blob in IndexedDB (capped safely) to keep tracks playable
+          // in Player and Playlists after closing and reopening the app.
+          const hasDirPicker =
+            typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker ===
+            'function';
+          if (!handleKey && (isAndroidApp || !hasDirPicker)) {
+            void saveLocalAudioBlob(baseRef.id, file);
+          }
 
           // Extract embedded cover, analyze ID3/FLAC/OGG/WAV metadata, check/save cache,
           // search internet if absent, or fall back to neutral cover picture
