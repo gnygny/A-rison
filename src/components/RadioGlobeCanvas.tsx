@@ -34,6 +34,8 @@ interface RadioGlobeCanvasProps {
   onDragEndStations?: () => void;
   onSelectStation: (station: RadioStation) => void;
   onPlayStation: (station: RadioStation) => void;
+  /** On Android/mobile, arrange globe commands vertically along the right edge and hide them until a swipe from the right. */
+  hideControlsOnMobile?: boolean;
 }
 
 type LayerFilter = 'all' | 'broadcast' | 'ham';
@@ -161,13 +163,34 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
   onDragEndStations,
   onSelectStation,
   onPlayStation,
+  hideControlsOnMobile = false,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [projection, setProjection] = useState<MapProjectionMode>('globe');
   const [layerFilter, setLayerFilter] = useState<LayerFilter>('all');
   const [hoveredStation, setHoveredStation] = useState<RadioStation | null>(null);
   const [hoveredCountryName, setHoveredCountryName] = useState<string | null>(null);
   const [globePanTool, setGlobePanTool] = useState(false);
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const edgeSwipeRef = useRef<{
+    active: boolean;
+    mode: 'open' | 'close';
+    startX: number;
+    startY: number;
+  }>({
+    active: false,
+    mode: 'open',
+    startX: 0,
+    startY: 0,
+  });
+  const suppressTapAfterSwipeRef = useRef(false);
+
+  useEffect(() => {
+    if (!hideControlsOnMobile && mobileControlsOpen) {
+      setMobileControlsOpen(false);
+    }
+  }, [hideControlsOnMobile, mobileControlsOpen]);
 
   // Camera state for 3D Globe (rotate + zoom up to 6x + pan)
   const [globeView, setGlobeView] = useState({
@@ -914,7 +937,63 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
     return closest?.station ?? null;
   };
 
+  const tryStartRightEdgeSwipe = (clientX: number, clientY: number): boolean => {
+    if (!hideControlsOnMobile || mobileControlsOpen) return false;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return false;
+    const distFromRight = rect.right - clientX;
+    if (distFromRight <= 48 && distFromRight >= -4) {
+      edgeSwipeRef.current = {
+        active: true,
+        mode: 'open',
+        startX: clientX,
+        startY: clientY,
+      };
+      return true;
+    }
+    return false;
+  };
+
+  const handleRightEdgeSwipeMove = (clientX: number, clientY: number): boolean => {
+    const s = edgeSwipeRef.current;
+    if (!s.active) return false;
+    const dx = clientX - s.startX;
+    const dy = clientY - s.startY;
+    if (Math.abs(dy) > 36 && Math.abs(dy) > Math.abs(dx)) {
+      s.active = false;
+      return false;
+    }
+    if (s.mode === 'open' && dx <= -30 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+      setMobileControlsOpen(true);
+      suppressTapAfterSwipeRef.current = true;
+      s.active = false;
+      return true;
+    }
+    if (s.mode === 'close' && dx >= 28 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+      setMobileControlsOpen(false);
+      suppressTapAfterSwipeRef.current = true;
+      s.active = false;
+      return true;
+    }
+    return true;
+  };
+
+  const endRightEdgeSwipe = () => {
+    edgeSwipeRef.current.active = false;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    suppressTapAfterSwipeRef.current = false;
+    if (tryStartRightEdgeSwipe(e.clientX, e.clientY)) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      e.stopPropagation();
+      return;
+    }
+    if (hideControlsOnMobile && mobileControlsOpen) {
+      setMobileControlsOpen(false);
+      suppressTapAfterSwipeRef.current = true;
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     const mode =
       projection === 'flat'
@@ -937,6 +1016,11 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (edgeSwipeRef.current.active) {
+      handleRightEdgeSwipeMove(e.clientX, e.clientY);
+      e.stopPropagation();
+      return;
+    }
     if (!dragRef.current.dragging) {
       const hit = findHitStation(e.clientX, e.clientY);
       setHoveredStation(hit);
@@ -984,6 +1068,15 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (edgeSwipeRef.current.active) {
+      endRightEdgeSwipe();
+      return;
+    }
+    if (suppressTapAfterSwipeRef.current) {
+      suppressTapAfterSwipeRef.current = false;
+      dragRef.current.dragging = false;
+      return;
+    }
     const wasMoved = dragRef.current.moved;
     dragRef.current.dragging = false;
     if (!wasMoved) {
@@ -1055,7 +1148,28 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
   const hamCount = stations.filter((s) => s.category === 'ham').length;
 
   return (
-    <div className="relative flex h-full min-h-[340px] flex-1 flex-col overflow-hidden bg-[#04080F]">
+    <div
+      ref={containerRef}
+      onTouchStart={(e) => {
+        if (!hideControlsOnMobile || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        if (!mobileControlsOpen) {
+          if (tryStartRightEdgeSwipe(t.clientX, t.clientY)) {
+            e.stopPropagation();
+          }
+        }
+      }}
+      onTouchMove={(e) => {
+        if (!hideControlsOnMobile || !edgeSwipeRef.current.active || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        if (handleRightEdgeSwipeMove(t.clientX, t.clientY)) {
+          e.stopPropagation();
+        }
+      }}
+      onTouchEnd={endRightEdgeSwipe}
+      onTouchCancel={endRightEdgeSwipe}
+      className="relative flex h-full min-h-[340px] flex-1 flex-col overflow-hidden bg-[#04080F]"
+    >
       <canvas
         ref={canvasRef}
         data-testid="radio-globe-canvas"
@@ -1148,14 +1262,58 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
         </div>
       </div>
 
-      {/* Top-Right Camera Controls: Pan, Rotate, Zoom In/Out, Reset */}
-      <div className="absolute top-3 right-3 flex items-center gap-1">
+      {/* Subtle right-edge swipe indicator on Android/mobile when vertical globe commands are hidden */}
+      {hideControlsOnMobile && !mobileControlsOpen && (
+        <div
+          data-testid="globe-controls-swipe-edge"
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 right-0 z-20 h-16 w-1 -translate-y-1/2 rounded-l bg-[var(--signal)]/55"
+        />
+      )}
+
+      {/* Camera Controls: Vertical slide-in right drawer on Android/mobile (swipe from right); horizontal top-right bar on desktop */}
+      <div
+        data-testid="globe-camera-controls"
+        data-orientation={hideControlsOnMobile ? 'vertical' : 'horizontal'}
+        data-controls-open={hideControlsOnMobile ? (mobileControlsOpen ? 'true' : 'false') : 'true'}
+        aria-hidden={hideControlsOnMobile && !mobileControlsOpen}
+        inert={hideControlsOnMobile && !mobileControlsOpen}
+        onTouchStart={(e) => {
+          if (!hideControlsOnMobile || !mobileControlsOpen || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          edgeSwipeRef.current = {
+            active: true,
+            mode: 'close',
+            startX: t.clientX,
+            startY: t.clientY,
+          };
+          e.stopPropagation();
+        }}
+        onTouchMove={(e) => {
+          if (!hideControlsOnMobile || !edgeSwipeRef.current.active || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          handleRightEdgeSwipeMove(t.clientX, t.clientY);
+          e.stopPropagation();
+        }}
+        onTouchEnd={endRightEdgeSwipe}
+        onTouchCancel={endRightEdgeSwipe}
+        className={
+          hideControlsOnMobile
+            ? `absolute top-1/2 right-2 z-30 flex -translate-y-1/2 flex-col items-center gap-1.5 border border-[#243242] bg-[#070E18]/92 p-1.5 backdrop-blur-xs transition-all duration-200 ease-out ${
+                mobileControlsOpen
+                  ? 'translate-x-0 opacity-100 shadow-[0_12px_32px_rgba(0,0,0,0.55)]'
+                  : 'pointer-events-none translate-x-[calc(100%+14px)] opacity-0'
+              }`
+            : 'absolute top-3 right-3 flex items-center gap-1'
+        }
+      >
         {projection === 'globe' && (
           <SwKey
             size="icon"
             active={globePanTool}
             aria-label="Toggle globe pan mode"
             title={globePanTool ? 'Drag to Pan' : 'Drag to Rotate (click to Pan)'}
+            className="touch-manipulation"
             onClick={() => setGlobePanTool((p) => !p)}
           >
             <KubaiIcons.HandPan size={15} />
@@ -1165,6 +1323,7 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           size="icon"
           aria-label="Rotate left"
           title="Rotate Left"
+          className="touch-manipulation"
           onClick={() => handleRotateStep(-18)}
         >
           <KubaiIcons.RotateLeft size={15} />
@@ -1173,6 +1332,7 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           size="icon"
           aria-label="Rotate right"
           title="Rotate Right"
+          className="touch-manipulation"
           onClick={() => handleRotateStep(18)}
         >
           <KubaiIcons.RotateRight size={15} />
@@ -1181,6 +1341,7 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           size="icon"
           aria-label="Zoom in"
           title="Zoom In"
+          className="touch-manipulation"
           onClick={() => handleZoomDelta(1)}
         >
           <KubaiIcons.Plus size={16} />
@@ -1189,6 +1350,7 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           size="icon"
           aria-label="Zoom out"
           title="Zoom Out"
+          className="touch-manipulation"
           onClick={() => handleZoomDelta(-1)}
         >
           <KubaiIcons.Minus size={16} />
@@ -1197,6 +1359,7 @@ export const RadioGlobeCanvas: React.FC<RadioGlobeCanvasProps> = ({
           size="icon"
           aria-label="Reset camera view"
           title="Reset View"
+          className="touch-manipulation"
           onClick={handleResetCamera}
         >
           <KubaiIcons.Refresh size={15} />

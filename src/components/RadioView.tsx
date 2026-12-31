@@ -1240,6 +1240,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
               handleSelectStation(st);
               onPlayStation(st);
             }}
+            hideControlsOnMobile={swipeToDeleteEnabled}
           />
         ) : (
           <div ref={listContainerRef} className="flex-1 overflow-y-auto p-3 space-y-4">
